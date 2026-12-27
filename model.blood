@@ -10,6 +10,8 @@ pub enum Error {
     /// Another program or service failed.
     Outside { message: str }
     Storage { message: str }
+    /// Nobody is signed in, or the wrong person is.
+    Denied { message: str }
 }
 
 pub fn Error.message(e: Error) -> str {
@@ -18,11 +20,15 @@ pub fn Error.message(e: Error) -> str {
         .NotFound { message } => message.clone(),
         .Outside { message } => message.clone(),
         .Storage { message } => message.clone(),
+        .Denied { message } => message.clone(),
     }
 }
 
 priv fn invalid(move message: str) -> Error { Error.Invalid { message } }
 priv fn outside(move message: str) -> Error { Error.Outside { message } }
+
+/// Whether `list` has `word`.
+priv fn is_one_of(word: str, list: [str]) -> bool { for w in list { if w == word { return true } }; false }
 
 /// One published version. The age is calculated here, so the model never does date arithmetic.
 @derive(std.Json, Eq, Show)
@@ -44,7 +50,7 @@ pub struct Vulnerability {
 }
 
 /// One thing that may need work, with everything that is known about it. Nothing is left out or
-/// judged here; that is up to `MAINT.md` and the model.
+/// judged here; that is up to the instructions and the model.
 @derive(std.Json, Eq, Show)
 pub struct Subject {
     pub name: str
@@ -54,6 +60,8 @@ pub struct Subject {
     pub installed: str = ""
     pub releases: Vec<Release> = []
     pub vulnerabilities: Vec<Vulnerability> = []
+    /// What else is said about the version, such as that nobody maintains it any more.
+    pub notices: Vec<str> = []
     /// It is only there because another package needs it.
     pub indirect: bool = false
     /// The file holds other versions of it too, so the version is needed to tell them apart.

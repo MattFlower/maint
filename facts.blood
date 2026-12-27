@@ -10,7 +10,9 @@ priv struct OsvRange { kind: str = "", events: Vec<OsvEvent> = [] }
 @derive(std.Json)
 priv struct OsvName { name: str = "", version: str = "", ecosystem: str = "" }
 @derive(std.Json)
-priv struct OsvAffected { package: Option<OsvName> = .None, ranges: Vec<OsvRange> = [] }
+priv struct OsvExtra { informational: Option<str> = .None }
+@derive(std.Json)
+priv struct OsvAffected { package: Option<OsvName> = .None, ranges: Vec<OsvRange> = [], database_specific: Option<OsvExtra> = .None }
 @derive(std.Json)
 priv struct OsvVulnerability { id: str, summary: Option<str> = .None, details: Option<str> = .None, affected: Vec<OsvAffected> = [] }
 @derive(std.Json)
@@ -44,22 +46,31 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
     for result in report.results {
         for p in result.packages {
             let found: Vec<Vulnerability> = []
+            let notices: Vec<str> = []
             for g in p.groups {
                 let id = if g.ids.is_empty() { "" } else { g.ids[0].clone() }
                 for a in g.aliases { if a.starts_with("CVE-") { id = a.clone(); break } }
                 let summary = ""
                 let fixed: Vec<str> = []
+                let kind = ""
+                let vulnerable = false
                 for v in p.vulnerabilities {
                     if !g.ids.contains(v.id) { continue }
                     if summary.is_empty() { summary = shorten(v.summary ?? v.details ?? "", 300) }
                     for a in v.affected {
                         if a.package is .Some(name) && !same_name(name.name, p.package.name) { continue }
+                        // RustSec also lists packages that are merely unmaintained. "unsound" is a real hole.
+                        match a.database_specific {
+                            .Some(OsvExtra { informational: .Some(k) }) if k == "unmaintained" || k == "notice" => kind = k.clone(),
+                            _ => vulnerable = true,
+                        }
                         for r in a.ranges { for e in r.events {
                             // Git ranges name commits, which aren't versions anyone can install.
                             if e.fixed is .Some(f) && f.len() < 40 && !fixed.contains(f) { fixed.push(f.clone()) }
                         } }
                     }
                 }
+                if !kind.is_empty() && !vulnerable { notices.push("$id, $kind: ${squeeze(summary)}"); continue }
                 fixed.sort_by({ (a: str, b: str) -> Ordering => compare_versions(a, b).cmp(0) })
                 found.push(Vulnerability { id, severity: severity_name(std.num.parse_f64(g.max_severity) ?? 0.0), summary, fixed_in: fixed })
             }
@@ -69,6 +80,7 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
                 source: short_path(root, result.source.path),
                 installed: p.package.version.clone(),
                 vulnerabilities: found,
+                notices,
             })
         }
     }

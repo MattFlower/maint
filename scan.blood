@@ -19,7 +19,7 @@ priv fn locate_tools(look: bool) -> str {
 @derive(std.Json)
 priv struct TrackedArgs { installed: str = "", file: str = "", repo: str = "", ecosystem: str = "", package: str = "" }
 
-/// Turns something that `MAINT.md` asks for into a subject with facts. The model only says where
+/// Turns something that the owner asks for into a subject with facts. The model only says where
 /// to look. Code reads the version and gets the releases, so the rules can rely on them.
 pub fn locate(at: Checkout, wish: Wish) -> Subject needs { Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let messages: Vec<str> = [said("system", LOCATE_PROMPT), said("user", "What: ${wish.name}\nThe owner's words: ${wish.sentence}\n\nThe project's files:\n${matching_files(at, "")}")]
@@ -81,6 +81,8 @@ pub struct Run {
     pub problems: Vec<str> = []
     /// Something kept maint from doing its job, rather than from doing one part of it.
     pub failed: bool = false
+    /// The project isn't live yet, so nothing leaves maint.
+    pub preview: bool = false
     /// What was done about it, for people to read.
     pub done: Vec<str> = []
 }
@@ -96,7 +98,7 @@ pub fn read_maint_file(at: Checkout) -> str needs { std.sys.Fs } fails { Error }
     read_project_file(at, "MAINT.md")?
 }
 
-/// Adds the versions of every dependency the project names itself or that has a vulnerability.
+/// Adds the versions of every dependency the project names itself or that something is known about.
 /// The others are only there because something else needs them.
 priv fn dependency_subjects(at: Checkout, mut run: Run) -> Vec<Subject> needs { Web, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     let out: Vec<Subject> = []
@@ -112,7 +114,7 @@ priv fn dependency_subjects(at: Checkout, mut run: Run) -> Vec<Subject> needs { 
             }
             direct = names_package(text, s.name)
         }
-        if !direct && s.vulnerabilities.is_empty() { continue }
+        if !direct && s.vulnerabilities.is_empty() && s.notices.is_empty() { continue }
         let releases = package_versions(s.ecosystem, s.name, s.installed) catch {
             e => { run.problems.push("No versions of ${s.name}: ${e.message()}"); [] }
         }
@@ -125,7 +127,7 @@ priv fn dependency_subjects(at: Checkout, mut run: Run) -> Vec<Subject> needs { 
 
 /// Whether there is anything to decide about a dependency.
 priv fn needs_decision(s: Subject, rules: [Rule]) -> bool {
-    !s.vulnerabilities.is_empty() || best_allowed(s, rules).is_some() || hours_left(s, rules).is_some()
+    !s.vulnerabilities.is_empty() || !s.notices.is_empty() || best_allowed(s, rules).is_some() || hours_left(s, rules).is_some()
 }
 
 /// How many questions the model gets at the same time.

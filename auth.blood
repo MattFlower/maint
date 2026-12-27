@@ -1,0 +1,111 @@
+/// Logins and browser sessions, the way ptrack has them.
+///
+/// A login is made on the server with `maint user add`, so a stranger on the network can't claim
+/// a new installation. Passwords are stored as Argon2id hashes. A session token is 256 random
+/// bits, so a plain SHA-256 of it is enough, and the database never holds one that would work.
+namespace maint
+
+// The OWASP minimum for Argon2id: 19 MiB, two passes, one lane.
+priv const ARGON_KIB: u32 = 19456
+priv const ARGON_PASSES: u32 = 2
+priv const MIN_PASSWORD: u64 = 8
+pub const MAX_PASSWORD: u64 = 1000
+priv const MAX_FAILURES: i64 = 5
+pub const SESSION_SECONDS: i64 = 2592000
+
+/// Someone who is signed in with a browser.
+@derive(sql.Row, Eq, Show)
+pub struct Person { pub account: i64, pub name: str, pub session: str }
+
+@derive(sql.Row)
+priv struct AccountRow { id: i64, name: str, salt: str, hash: str, failures: i64, locked_until: i64 }
+
+priv fn denied(message: str) -> Error { Error.Denied { message: message.clone() } }
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    std.text.to_hex(std.sys.Random.bytes(bytes) catch { std.os.Errno { .. } => fail outside("This computer couldn't provide random numbers.") })
+}
+
+priv fn hash_password(password: str, salt: str) -> str fails { Error } {
+    std.text.to_hex(std.crypto.argon2id(password, salt, ARGON_KIB, ARGON_PASSES, 1, 32) catch { _ => fail outside("The password couldn't be processed.") })
+}
+
+priv fn check_password(password: str) fails { Error } {
+    if password.len() < MIN_PASSWORD { fail invalid("A password needs at least $MIN_PASSWORD characters.") }
+    if password.len() > MAX_PASSWORD { fail invalid("That password is too long.") }
+}
+
+priv fn find_account(name: str) -> Option<AccountRow> needs { sql.Db } fails { Error } {
+    let who = name.trim()
+    sql"SELECT id, name, salt, hash, failures, locked_until FROM accounts WHERE name = $who".query_opt<AccountRow>() catch { e => fail storage(e) }
+}
+
+pub fn list_logins() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"SELECT id, name, salt, hash, failures, locked_until FROM accounts ORDER BY name".query_as<AccountRow>() catch { e => fail storage(e) }
+    let out: Vec<str> = []
+    for r in rows { out.push(r.name.clone()) }
+    out
+}
+
+pub fn add_login(name: str, password: str) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Error } {
+    let who = name.trim()
+    if who.is_empty() || who.len() > 60 { fail invalid("A name needs 1 to 60 characters.") }
+    if find_account(who)?.is_some() { fail invalid("$who already has a login. To change its password, run: maint user password \"$who\"") }
+    check_password(password)?
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    let now = now_seconds()
+    run_sql(sql"INSERT INTO accounts(name, salt, hash, created_at) VALUES($who, $salt, $hash, $now)")?
+}
+
+/// Takes a login away and signs that person out everywhere.
+pub fn remove_login(name: str) needs { sql.Db } fails { Error } {
+    let .Some(a) = find_account(name)? else { fail Error.NotFound { message: "${name.trim()} has no login." } }
+    run_sql(sql"DELETE FROM accounts WHERE id = ${a.id}")?
+}
+
+/// Sets a password without asking for the old one, and signs that person out everywhere.
+pub fn reset_password(name: str, password: str) needs { sql.Db, std.sys.Random } fails { Error } {
+    let .Some(a) = find_account(name)? else { fail Error.NotFound { message: "${name.trim()} has no login." } }
+    check_password(password)?
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    run_sql(sql"UPDATE accounts SET salt = $salt, hash = $hash, failures = 0, locked_until = 0 WHERE id = ${a.id}")?
+    run_sql(sql"DELETE FROM sessions WHERE account_id = ${a.id}")?
+}
+
+/// Signs in and returns the token for the browser's cookie. Five wrong passwords in a row lock
+/// the login for a minute, which makes guessing hopeless without locking anyone out for long.
+pub fn sign_in(name: str, password: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Error } {
+    let wrong = "That name and password don't match."
+    if password.len() > MAX_PASSWORD { fail denied(wrong) }
+    let now = now_seconds()
+    let .Some(a) = find_account(name)? else {
+        // Take as long as for a real login, so the time doesn't reveal which names exist.
+        let _ = hash_password(password, "no such account.")?
+        fail denied(wrong)
+    }
+    if a.locked_until > now { fail denied("Too many wrong passwords. Wait a minute and try again.") }
+    if !std.crypto.ct_eq(hash_password(password, a.salt)?, a.hash) {
+        let failures = a.failures + 1
+        let locked: i64 = 0
+        if failures >= MAX_FAILURES { failures = 0; locked = now + 60 }
+        run_sql(sql"UPDATE accounts SET failures = $failures, locked_until = $locked WHERE id = ${a.id}")?
+        fail denied(wrong)
+    }
+    run_sql(sql"UPDATE accounts SET failures = 0, locked_until = 0 WHERE id = ${a.id}")?
+    let token = random_hex(32)?
+    let stored = fingerprint(token)
+    let until = now + SESSION_SECONDS
+    run_sql(sql"DELETE FROM sessions WHERE expires_at <= $now")?
+    run_sql(sql"INSERT INTO sessions(token, account_id, expires_at) VALUES($stored, ${a.id}, $until)")?
+    token
+}
+
+pub fn sign_out(who: Person) needs { sql.Db } fails { Error } { run_sql(sql"DELETE FROM sessions WHERE token = ${who.session}")? }
+
+pub fn find_person(token: str) -> Option<Person> needs { sql.Db, std.sys.Clock } fails { Error } {
+    let stored = fingerprint(token)
+    let now = now_seconds()
+    sql"SELECT a.id AS account, a.name, s.token AS session FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token = $stored AND s.expires_at > $now".query_opt<Person>() catch { e => fail storage(e) }
+}

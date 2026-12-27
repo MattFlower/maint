@@ -17,6 +17,18 @@ test "osv-scanner's report becomes subjects with their vulnerabilities" {
     for v in list[1].vulnerabilities { assert !v.fixed_in.is_empty() }
 }
 
+test "an unmaintained package isn't a vulnerable one" {
+    let list = read_osv("/work/app", OSV_NOTICES)?
+    assert list[0].name == "chrono"
+    assert list[0].vulnerabilities.is_empty()
+    assert list[0].notices == ["RUSTSEC-2026-0543, unmaintained: chrono is unmaintained"]
+    assert list[1].vulnerabilities.len() == 1
+    assert list[1].vulnerabilities[0].fixed_in == ["1.0.157"]
+    assert list[1].notices.is_empty()
+    // Unsound code is a hole, although RustSec calls it informational too.
+    assert list[2].vulnerabilities.len() == 1
+}
+
 test "a report that isn't JSON is an error, not an empty project" {
     assert (try read_osv("/x", "oops")) is .Err(Error.Outside { .. })
 }

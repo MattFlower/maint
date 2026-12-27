@@ -159,3 +159,34 @@ test "the lowest version that has every fix" {
     assert lowest_fix(Subject { vulnerabilities: [lines], ..foo("1.2.0") }, []) == .Some("1.4.0")
     assert lowest_fix(Subject { vulnerabilities: [Vulnerability { fixed_in: [], ..critical("1") }], ..foo("1.2.0") }, []) is .None
 }
+
+test "an indirect package moves no further than its fix, unless the owner says so" {
+    provide { std.sys.Host } {
+        let s = Subject { indirect: true, vulnerabilities: [critical("1.2.3")], ..foo("1.2.0") }
+        provide { Web.Offline, Model.Script([ticket("1.4.0"), ticket("1.2.3")], FINE) } { assert decide(nowhere(), "", Instructions {}, s)?.target == "1.2.3" }
+        let quoted = says("file_ticket", "{\"title\":\"Up\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Asked for.\",\"instruction\":\"Always take the newest.\"}")
+        provide { Web.Offline, Model.Script([quoted], FINE) } { assert decide(nowhere(), "Always take the newest.", Instructions {}, s)?.target == "1.4.0" }
+    }
+}
+
+test "an indirect package without a vulnerability needs nothing, unless the owner asks" {
+    provide { std.sys.Host } {
+        let s = Subject { indirect: true, notices: ["RUSTSEC-1, unmaintained: foo is unmaintained"], ..foo("1.2.0") }
+        assert describe(s, []).contains("Notices, which aren't vulnerabilities:\n- RUSTSEC-1, unmaintained: foo is unmaintained")
+        assert !describe(s, []).contains("Lowest allowed version")
+        provide { Web.Offline, Model.Script([ticket("1.2.3"), says("skip", "{\"reason\":\"Nothing to do.\"}")], FINE) } { assert decide(nowhere(), "", Instructions {}, s)?.action == .Skip }
+        let quoted = says("file_ticket", "{\"title\":\"Up\",\"target_version\":\"1.2.3\",\"details\":\"Up.\",\"reason\":\"Asked for.\",\"instruction\":\"Move off unmaintained versions.\"}")
+        provide { Web.Offline, Model.Script([quoted], FINE) } { assert decide(nowhere(), "Move off unmaintained versions.", Instructions {}, s)?.target == "1.2.3" }
+    }
+}
+
+test "the title and the version have to agree" {
+    provide { std.sys.Host } {
+        let slip = says("file_ticket", "{\"title\":\"Upgrade foo from 1.2.0 to 1.2.3.\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Behind.\"}")
+        let right = says("file_ticket", "{\"title\":\"Upgrade foo from 1.2.0 to v1.2.3\",\"target_version\":\"1.2.3\",\"details\":\"Up.\",\"reason\":\"Behind.\"}")
+        provide { Web.Offline, Model.Script([slip, right], FINE) } { assert decide(nowhere(), "", Instructions {}, foo("1.2.0"))?.target == "1.2.3" }
+        // A title without a version, or with one that isn't a release, says nothing about it.
+        let plain = says("file_ticket", "{\"title\":\"Upgrade foo for Node 24.0.0\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Behind.\"}")
+        provide { Web.Offline, Model.Script([plain], FINE) } { assert decide(nowhere(), "", Instructions {}, foo("1.2.0"))?.target == "1.4.0" }
+    }
+}

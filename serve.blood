@@ -1,4 +1,5 @@
-/// The part that keeps running: a schedule, and a web server that so far only says it is alive.
+/// The part that keeps running: the web server, and beside it two processes. One looks at projects
+/// on schedule, and the other does the short jobs that the browser asks for.
 namespace maint
 
 /// Seconds between two looks at a project, and after one that failed.
@@ -7,24 +8,11 @@ priv const RETRY: i64 = 1800
 /// How long maint may be unable to do its job before the owner hears about it.
 priv const PATIENT: i64 = 24 * 3600
 
-pub layer Site: http.App needs { sql.Db } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", 0, http.RoutePolicy {})?
-        b.add(.Get, "/health", 1, http.RoutePolicy {})?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        let fine = (try list_projects()).ok().is_some()
-        http.Response.text(if fine { 200 } else { 503 }, if fine { "maint is running.\n" } else { "maint can't read its database.\n" })
-            .with_header("Cache-Control", "no-store")
-            .with_header("X-Content-Type-Options", "nosniff")
-    }
-}
-
 /// Whether it is time to look at a project. `waiting` is when the next decision that was put off
-/// is due, if there is one.
+/// is due, if there is one. A project that isn't live is only looked at when something about it
+/// was changed.
 pub fn is_due(p: Project, waiting: Option<i64>, now: i64) -> bool {
+    if !p.live && p.failure.is_empty() { return p.started_at == 0 }
     if now - p.started_at >= (if p.failure.is_empty() { EVERY } else { RETRY }) { return true }
     waiting is .Some(at) && at <= now
 }
@@ -37,6 +25,7 @@ pub fn note_result(p: Project, failure: str) needs { sql.Db, std.sys.Clock } fai
         return ()
     }
     mark_failed(p.id, failure)?
+    if !p.live { return () }
     let since = std.num.max(p.worked_at, p.added_at)
     if now_seconds() - since < PATIENT { return () }
     raise_alert(p.id, "maint", "since $since", "maint hasn't been able to check ${p.name} for a day", "Nothing about ${p.name} is being watched until this is fixed. The last problem was:\n\n$failure")?
@@ -52,7 +41,8 @@ priv fn run_self(words: [str], seconds: u64) -> str needs { std.sys.Process, std
         std.sys.IoError { kind: .TimedOut, .. } => return "It took longer than ${seconds / 60} minutes and was stopped."
         std.sys.IoError { kind, .. } => return "It couldn't be started: ${std.text.show(kind)}"
     }
-    std.sys.Stdio.eprintln("${out.stdout.trim()}\n${out.stderr.trim()}".trim())
+    let said = "${out.stdout.trim()}\n${out.stderr.trim()}".trim()
+    if !said.is_empty() { std.sys.Stdio.eprintln(said) }
     if out.timed_out { return "It took longer than ${seconds / 60} minutes and was stopped." }
     // 2 means that it worked, with problems that don't keep maint from doing its job.
     if out.status is .Code { code } && (code == 0 || code == 2) { return "" }
@@ -62,44 +52,83 @@ priv fn run_self(words: [str], seconds: u64) -> str needs { std.sys.Process, std
     if last.is_empty() { "It ended unexpectedly." } else { shorten(last, 400) }
 }
 
-/// Looks at the projects that are due, one after the other, for as long as maint runs.
-pub fn keep_watch() needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Removes the copies of repositories whose project is gone.
+priv fn sweep(folder: str) needs { sql.Db, std.sys.Fs } fails { Error } {
+    let known: Vec<str> = []
+    for p in list_projects()? { known.push("${p.id}") }
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let name = entry.name.clone()
+        // Only what maint made: its folders are named after a project's number.
+        if (try std.num.parse_i64(name)).ok().is_none() || known.contains(name) { continue }
+        std.sys.Fs.remove_tree("$folder/$name") catch { std.sys.IoError { kind, .. } => fail outside("Couldn't remove $folder/$name: ${std.text.show(kind)}") }
+    }
+}
+
+/// Looks at the projects that are due, one after the other, for as long as maint runs. `data` is
+/// maint's own folder.
+pub fn keep_watch(data: str) needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let alerted: i64 = 0
+    let swept: i64 = 0
     while true {
         try {
+            if now_seconds() - swept >= 600 { swept = now_seconds(); sweep("$data/repos")? }
             for p in list_projects()? {
                 if !is_due(p, next_decision(p.id, p.started_at)?, now_seconds()) { continue }
                 std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.sys.Clock.wall())} looking at ${p.name}")
                 mark_started(p.id)?
                 note_result(p, run_self(["scan", p.name.clone()], 3600))?
+                // Another one may have been asked for in the meantime.
+                break
             }
-            if now_seconds() - alerted >= 300 && !open_alerts()?.is_empty() {
+            // An answered alert stops repeating at once.
+            if (now_seconds() - alerted >= 300 && !open_alerts()?.is_empty()) || (now_seconds() - alerted >= 30 && !settled_alerts()?.is_empty()) {
                 alerted = now_seconds()
                 let failure = run_self(["alerts"], 300)
                 if !failure.is_empty() { std.sys.Stdio.eprintln("Alerts couldn't be sent. $failure") }
             }
         } catch { e => std.sys.Stdio.eprintln("maint: ${e.message()}") }
-        std.sys.Clock.sleep(std.time.seconds(30))
+        std.sys.Clock.sleep(std.time.seconds(2))
     }
 }
 
-/// Serves until it is told to stop. The schedule runs in a process of its own. If that one ends,
-/// this ends too, so that whatever started maint notices and starts both again.
+/// Does the jobs that the browser asks for, each in a process of its own.
+pub fn keep_jobs() needs { sql.Db, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        try {
+            let jobs = waiting_jobs()?
+            for j in jobs { mark_job(j.id, "working", "")? }
+            let failures = std.tasks.for_n_bounded(jobs.len(), 4, { i => run_self(["job", "${jobs[i].id}"], 240) })
+            for i in 0..jobs.len() { if !failures[i].is_empty() { mark_job(jobs[i].id, "failed", failures[i])? } }
+        } catch { e => std.sys.Stdio.eprintln("maint: ${e.message()}") }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+}
+
+/// Starts maint once more beside the server, in a group of its own, so that stopping it also
+/// stops what it started.
+priv fn start_beside(word: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, word)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// Serves until it is told to stop. If one of the processes beside it ends, this ends too, so that
+/// whatever started maint notices and starts everything again.
 pub fn serve(any_address: bool, port: u16) needs { sql.Db, http.App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_on(if any_address { http.ANY_ADDR } else { http.LOOPBACK }, port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let cmd = std.sys.command(std.sys.Process.self_path()?)
-    std.sys.arg(mut cmd, "watch")
-    // A group of its own, so that stopping it also stops a scan that is going on.
-    let watcher = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    mark_idle()?
+    let watcher = start_beside("watch")?
     defer watcher.abort()
+    let worker = start_beside("jobs")?
+    defer worker.abort()
     std.sys.Stdio.eprintln("maint is running at http://localhost:$port")
     let ended = false
     http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 500, tick_ms: .Some(1000) }, { _ =>
-        ended = (watcher.try_wait() ?? .None).is_some()
+        ended = (watcher.try_wait() ?? .None).is_some() || (worker.try_wait() ?? .None).is_some()
         if ended { .Stop } else { .Continue }
     })?
-    if ended { fail outside("The schedule ended unexpectedly.") }
+    if ended { fail outside("The schedule or the jobs ended unexpectedly.") }
 }

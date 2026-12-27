@@ -58,8 +58,41 @@ ALTER TABLE projects ADD COLUMN failure TEXT NOT NULL DEFAULT '';
 UPDATE projects SET added_at = CAST(strftime('%s', 'now') AS INTEGER);
 "#
 
+priv const SCHEMA_V3: str = r#"
+ALTER TABLE projects ADD COLUMN instructions TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN file_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN live INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN busy INTEGER NOT NULL DEFAULT 0;
+UPDATE projects SET live = 1;
+ALTER TABLE decisions ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE alerts ADD COLUMN target TEXT NOT NULL DEFAULT '';
+ALTER TABLE alerts ADD COLUMN instruction TEXT NOT NULL DEFAULT '';
+ALTER TABLE alerts ADD COLUMN until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE alerts ADD COLUMN answered_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE alerts ADD COLUMN answered_at INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE jobs(
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    project_id INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT '',
+    made_at INTEGER NOT NULL
+);
+CREATE TABLE accounts(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+"#
+
 pub fn migrate() needs { sql.Db } fails { Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }, sql.Migration { version: 2, name: "bundles and schedule", up: SCHEMA_V2 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
+    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }, sql.Migration { version: 2, name: "bundles and schedule", up: SCHEMA_V2 }, sql.Migration { version: 3, name: "browser", up: SCHEMA_V3 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
 }
 
 priv fn storage(e: sql.Error) -> Error { Error.Storage { message: "Database error: ${std.text.show(e)}" } }
@@ -83,9 +116,27 @@ pub struct Project {
     pub worked_at: i64
     /// What went wrong the last time, if anything did.
     pub failure: str
+    /// What the owner wrote in maint.
+    pub instructions: str = ""
+    /// What `MAINT.md` said when maint last looked, if the project has one.
+    pub file_text: str = ""
+    /// Tickets are filed. Until then maint only shows what it would do.
+    pub live: bool = true
+    /// maint is looking at it right now.
+    pub busy: bool = false
 }
 
-priv const PROJECT: str = "SELECT id, name, folder, repo, team, added_at, started_at, worked_at, failure FROM projects"
+/// Everything the owner asks for, wherever it is written. All of it counts, so when two
+/// instructions disagree, the stricter one decides.
+pub fn Project.asks(p: Project) -> str { both_texts(p.instructions, p.file_text) }
+
+/// What the owner wrote in maint, followed by what `MAINT.md` says.
+pub fn both_texts(own: str, file: str) -> str {
+    if own.trim().is_empty() { return file.trim().clone() }
+    if file.trim().is_empty() { own.trim().clone() } else { "${own.trim()}\n\n${file.trim()}" }
+}
+
+priv const PROJECT: str = "SELECT id, name, folder, repo, team, added_at, started_at, worked_at, failure, instructions, file_text, live, busy FROM projects"
 
 /// Adds a project, or changes where an existing one is. It has either a folder or a repository.
 pub fn add_project(name: str, folder: str, repo: str, team: str) -> Project needs { sql.Db, std.sys.Clock } fails { Error } {
@@ -97,12 +148,67 @@ pub fn add_project(name: str, folder: str, repo: str, team: str) -> Project need
     find_project(who)?
 }
 
+priv const MAX_TEXT: u64 = 20000
+
+/// Adds a project from the browser, with its instructions.
+pub fn create_project(name: str, repo: str, team: str, instructions: str) -> Project needs { sql.Db, std.sys.Clock } fails { Error } {
+    let who = name.trim()
+    if who.len() > 60 { fail invalid("That name is too long.") }
+    if (try find_project(who)).ok().is_some() { fail invalid("There already is a project named $who.") }
+    check_length(instructions)?
+    let where = check_repo(repo)?
+    let p = add_project(who, "", where, team)?
+    run_sql(sql"UPDATE projects SET instructions = $instructions WHERE id = ${p.id}")?
+    project_by_id(p.id)?
+}
+
+priv fn check_length(instructions: str) fails { Error } {
+    if instructions.len() > MAX_TEXT { fail invalid("The instructions are too long. $MAX_TEXT characters is the most.") }
+}
+
+/// What may be changed about a project. What isn't there stays as it is.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ProjectPatch {
+    pub repo: Option<str> = .None
+    pub team: Option<str> = .None
+    pub instructions: Option<str> = .None
+    pub live: Option<bool> = .None
+}
+
+/// Changes a project and makes maint look at it again as soon as it can.
+pub fn change_project(id: i64, change: ProjectPatch) needs { sql.Db } fails { Error } {
+    let p = project_by_id(id)?
+    let instructions = change.instructions ?? p.instructions.clone()
+    check_length(instructions)?
+    let team = (change.team ?? p.team.clone()).trim().clone()
+    if team.is_empty() { fail invalid("Choose the team that gets the tickets.") }
+    let repo = p.repo.clone()
+    let folder = p.folder.clone()
+    if change.repo is .Some(r) && r != p.repo { repo = check_repo(r)?; folder = "" }
+    let live = change.live ?? p.live
+    run_sql(sql"UPDATE projects SET repo = $repo, folder = $folder, team = $team, instructions = $instructions, live = $live, started_at = 0 WHERE id = $id")?
+}
+
+/// Makes maint look at a project as soon as it can.
+pub fn look_soon(id: i64) needs { sql.Db } fails { Error } { let _ = project_by_id(id)?; run_sql(sql"UPDATE projects SET started_at = 0 WHERE id = $id")? }
+
+pub fn keep_file_text(id: i64, text: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDATE projects SET file_text = $text WHERE id = $id")? }
+
+/// Whether the owner changed something about a project since `p` was read.
+pub fn has_changed(p: Project) -> bool needs { sql.Db } fails { Error } {
+    let now = project_by_id(p.id)?
+    now.instructions != p.instructions || now.live != p.live || now.team != p.team || now.repo != p.repo
+}
+
 /// Forgets a project and everything about it. Its tickets stay in the tracker.
 pub fn remove_project(id: i64) needs { sql.Db } fails { Error } { run_sql(sql"DELETE FROM projects WHERE id = $id")? }
 
-pub fn mark_started(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET started_at = $now WHERE id = $id")? }
-pub fn mark_worked(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET worked_at = $now, failure = '' WHERE id = $id")? }
-pub fn mark_failed(id: i64, failure: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDATE projects SET failure = $failure WHERE id = $id")? }
+pub fn mark_started(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET started_at = $now, busy = 1 WHERE id = $id")? }
+pub fn mark_worked(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET worked_at = $now, failure = '', busy = 0 WHERE id = $id")? }
+pub fn mark_failed(id: i64, failure: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDATE projects SET failure = $failure, busy = 0 WHERE id = $id")? }
+/// After a restart nothing is being looked at, whatever was noted before.
+pub fn mark_idle() needs { sql.Db } fails { Error } { run_sql(sql"UPDATE projects SET busy = 0")?; run_sql(sql"DELETE FROM jobs")? }
 
 /// When the first decision that was put off is due, leaving out those that `since` already saw.
 pub fn next_decision(id: i64, since: i64) -> Option<i64> needs { sql.Db } fails { Error } {
@@ -120,10 +226,16 @@ pub fn find_project(name: str) -> Project needs { sql.Db } fails { Error } {
     p
 }
 
+pub fn project_by_id(id: i64) -> Project needs { sql.Db } fails { Error } {
+    let found = sql"${sql.frag(PROJECT)} WHERE id = $id".query_opt<Project>() catch { e => fail storage(e) }
+    let .Some(p) = found else { fail Error.NotFound { message: "That project isn't watched any more." } }
+    p
+}
+
 @derive(sql.Row)
 priv struct ReadingRow { fingerprint: str, instructions: str }
 
-/// What the model made of `MAINT.md`, kept until the file or the model changes.
+/// What the model made of the instructions, kept until they or the model change.
 pub fn cached_instructions(project: i64, fingerprint: str) -> Option<Instructions> needs { sql.Db } fails { Error } {
     let row = sql"SELECT fingerprint, instructions FROM readings WHERE project_id = $project".query_opt<ReadingRow>() catch { e => fail storage(e) }
     let .Some(r) = row else { return .None }
@@ -156,7 +268,31 @@ pub fn keep_decision(project: i64, subject: str, facts: str, d: Decision, again:
     let action = std.text.show(d.action)
     let due: Option<i64> = .None
     if d.action == .Wait { due = .Some(now + d.hours * 3600) } else if again is .Some(hours) { due = .Some(now + hours * 3600) }
-    run_sql(sql"INSERT INTO decisions(project_id, subject, facts, action, target, reason, instruction, made_at, due_at) VALUES($project, $subject, $facts, $action, ${d.target}, ${d.reason}, ${d.instruction}, $now, $due) ON CONFLICT(project_id, subject) DO UPDATE SET facts = excluded.facts, target = excluded.target, action = excluded.action, reason = excluded.reason, instruction = excluded.instruction, made_at = excluded.made_at, due_at = excluded.due_at")?
+    run_sql(sql"INSERT INTO decisions(project_id, subject, facts, name, action, target, reason, instruction, made_at, due_at) VALUES($project, $subject, $facts, ${d.subject}, $action, ${d.target}, ${d.reason}, ${d.instruction}, $now, $due) ON CONFLICT(project_id, subject) DO UPDATE SET name = excluded.name, facts = excluded.facts, target = excluded.target, action = excluded.action, reason = excluded.reason, instruction = excluded.instruction, made_at = excluded.made_at, due_at = excluded.due_at")?
+}
+
+/// What is on record about everything maint looked at, newest first.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct DecisionRow { pub subject: str, pub name: str, pub action: str, pub target: str, pub reason: str, pub instruction: str, pub made_at: i64, pub due_at: Option<i64> }
+
+pub fn list_decisions(project: i64) -> Vec<DecisionRow> needs { sql.Db } fails { Error } {
+    sql"SELECT subject, name, action, target, reason, instruction, made_at, due_at FROM decisions WHERE project_id = $project ORDER BY made_at DESC, subject".query_as<DecisionRow>() catch { e => fail storage(e) }
+}
+
+/// Forgets what was decided about one subject, so that it is decided again.
+pub fn drop_decision(project: i64, subject: str) needs { sql.Db } fails { Error } { run_sql(sql"DELETE FROM decisions WHERE project_id = $project AND subject = $subject")? }
+
+/// Starts a preview from nothing: no decisions, and no tickets that were never sent.
+pub fn forget_preview(project: i64) needs { sql.Db } fails { Error } {
+    run_sql(sql"DELETE FROM decisions WHERE project_id = $project")?
+    run_sql(sql"DELETE FROM tickets WHERE project_id = $project AND identifier = ''")?
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct TicketNote { pub title: str, pub body: str, pub priority: i64, pub identifier: str, pub url: str, pub made_at: i64 }
+
+pub fn list_tickets(project: i64) -> Vec<TicketNote> needs { sql.Db } fails { Error } {
+    sql"SELECT title, body, priority, identifier, url, made_at FROM tickets WHERE project_id = $project ORDER BY (identifier <> ''), CASE WHEN identifier = '' THEN priority ELSE 0 END, made_at DESC, rowid DESC LIMIT 200".query_as<TicketNote>() catch { e => fail storage(e) }
 }
 
 @derive(sql.Row, Eq, Show)
@@ -187,32 +323,155 @@ pub fn retarget_ticket(uid: str, target: str, holes: str) needs { sql.Db } fails
     run_sql(sql"UPDATE tickets SET target = $target, holes = $holes WHERE uid = $uid")?
 }
 
-@derive(sql.Row, Eq, Show)
-pub struct AlertRow { pub id: i64, pub subject: str, pub title: str, pub message: str, pub state: str, pub receipt: str }
+/// Something that interrupts the owner. `state` is one of:
+/// - held: it still has to be sent
+/// - sent: it repeats on the owner's phone
+/// - acknowledged: the owner saw it
+/// - allowed: the owner allows the fix, although an instruction forbids it
+/// - kept: the owner keeps the instruction, and accepts the risk until `until`
+/// - over: the problem is gone, but the phone may still repeat it
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct AlertRow {
+    pub id: i64
+    pub project_id: i64
+    pub project: str
+    pub live: bool
+    pub subject: str
+    pub title: str
+    pub message: str
+    pub state: str
+    pub receipt: str
+    /// The version that would fix it. Empty if there is nothing to answer.
+    pub target: str
+    pub instruction: str
+    pub until: i64
+    pub answered_by: str
+    pub answered_at: i64
+    pub made_at: i64
+}
+
+priv const ALERT: str = "SELECT a.id, a.project_id, p.name AS project, p.live, a.subject, a.title, a.message, a.state, a.receipt, a.target, a.instruction, a.until, a.answered_by, a.answered_at, a.made_at FROM alerts a JOIN projects p ON p.id = a.project_id"
 
 /// Raises an alert unless the same one was raised before. It is only sent later.
 pub fn raise_alert(project: i64, subject: str, cause: str, title: str, message: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    raise_conflict(project, subject, cause, title, message, "", "")?
+}
+
+/// Raises an alert that the owner has to answer: whether `target` may be used although
+/// `instruction` forbids it. When an accepted risk has run out, it is raised again.
+pub fn raise_conflict(project: i64, subject: str, cause: str, title: str, message: str, target: str, instruction: str) needs { sql.Db, std.sys.Clock } fails { Error } {
     let now = now_seconds()
-    run_sql(sql"INSERT INTO alerts(project_id, subject, cause, title, message, state, made_at) VALUES($project, $subject, $cause, $title, $message, 'held', $now) ON CONFLICT(project_id, subject, cause) DO NOTHING")?
+    run_sql(sql"INSERT INTO alerts(project_id, subject, cause, title, message, target, instruction, state, made_at) VALUES($project, $subject, $cause, $title, $message, $target, $instruction, 'held', $now) ON CONFLICT(project_id, subject, cause) DO UPDATE SET state = CASE WHEN alerts.state = 'over' THEN 'sent' WHEN alerts.state = 'kept' AND alerts.until <= $now THEN 'held' ELSE alerts.state END")?
 }
 
-/// Forgets alerts about a subject that no longer has the problem, sent or not.
+/// What the owner answered to an alert, or how far it got.
+pub fn alert_state(project: i64, subject: str, cause: str) -> str needs { sql.Db } fails { Error } {
+    sql"SELECT COALESCE((SELECT state FROM alerts WHERE project_id = $project AND subject = $subject AND cause = $cause), '')".scalar<str>() catch { e => fail storage(e) }
+}
+
+/// Forgets alerts about a subject that no longer has the problem. One that still repeats on a
+/// phone stays until that was stopped.
 pub fn drop_alerts(project: i64, subject: str) needs { sql.Db } fails { Error } {
-    run_sql(sql"DELETE FROM alerts WHERE project_id = $project AND subject = $subject")?
+    run_sql(sql"UPDATE alerts SET state = 'over' WHERE project_id = $project AND subject = $subject AND receipt <> ''")?
+    run_sql(sql"DELETE FROM alerts WHERE project_id = $project AND subject = $subject AND receipt = ''")?
 }
 
+/// Alerts that nobody has reacted to.
 pub fn open_alerts() -> Vec<AlertRow> needs { sql.Db } fails { Error } {
-    sql"SELECT id, subject, title, message, state, receipt FROM alerts WHERE state IN ('held', 'sent') ORDER BY id".query_as<AlertRow>() catch { e => fail storage(e) }
+    sql"${sql.frag(ALERT)} WHERE a.state IN ('held', 'sent') ORDER BY a.id".query_as<AlertRow>() catch { e => fail storage(e) }
+}
+
+/// Alerts that need no more repeating, though the phone may still do it.
+pub fn settled_alerts() -> Vec<AlertRow> needs { sql.Db } fails { Error } {
+    sql"${sql.frag(ALERT)} WHERE a.state NOT IN ('held', 'sent') AND a.receipt <> '' ORDER BY a.id".query_as<AlertRow>() catch { e => fail storage(e) }
+}
+
+/// What the browser shows: everything that isn't over.
+pub fn list_alerts() -> Vec<AlertRow> needs { sql.Db } fails { Error } {
+    sql"${sql.frag(ALERT)} WHERE a.state <> 'over' ORDER BY a.made_at DESC, a.id DESC".query_as<AlertRow>() catch { e => fail storage(e) }
 }
 
 pub fn set_alert(id: i64, state: str, receipt: str) needs { sql.Db } fails { Error } {
     run_sql(sql"UPDATE alerts SET state = $state, receipt = $receipt WHERE id = $id")?
+    if state == "over" && receipt.is_empty() { run_sql(sql"DELETE FROM alerts WHERE id = $id")? }
+}
+
+/// The owner's answer to an alert: "allow" the fix this once, "keep" the instruction for `days`,
+/// or that it was "seen", when there is nothing to choose.
+pub fn answer_alert(id: i64, who: str, answer: str, days: i64) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let found = sql"${sql.frag(ALERT)} WHERE a.id = $id AND a.state <> 'over'".query_opt<AlertRow>() catch { e => fail storage(e) }
+    let .Some(a) = found else { fail Error.NotFound { message: "That is over already." } }
+    let now = now_seconds()
+    let until: i64 = 0
+    let state = match answer {
+        "allow" | "keep" if a.target.is_empty() => fail invalid("There is nothing to choose here."),
+        "allow" => "allowed",
+        "keep" => {
+            if days < 1 || days > 365 { fail invalid("A risk can be accepted for 1 to 365 days.") }
+            until = now + days * 86400
+            "kept"
+        }
+        "seen" if a.target.is_empty() => "acknowledged",
+        _ => fail invalid("maint doesn't know that answer."),
+    }
+    run_sql(sql"UPDATE alerts SET state = $state, until = $until, answered_by = $who, answered_at = $now WHERE id = $id")?
+    if !a.target.is_empty() {
+        // An answer that replaces another one also changes what was decided because of it.
+        drop_decision(a.project_id, a.subject)?
+        look_soon(a.project_id)?
+    }
 }
 
 /// The subjects that a project has alerts about.
 pub fn project_alerts(project: i64) -> Vec<str> needs { sql.Db } fails { Error } {
-    let rows = sql"SELECT id, subject, title, message, state, receipt FROM alerts WHERE project_id = $project".query_as<AlertRow>() catch { e => fail storage(e) }
+    let rows = sql"${sql.frag(ALERT)} WHERE a.project_id = $project".query_as<AlertRow>() catch { e => fail storage(e) }
     let out: Vec<str> = []
     for r in rows { if !out.contains(r.subject) { out.push(r.subject.clone()) } }
     out
 }
+
+// ---- Settings ----
+
+/// A setting, or an empty text if it was never changed.
+pub fn setting(name: str) -> str needs { sql.Db } fails { Error } {
+    sql"SELECT COALESCE((SELECT value FROM settings WHERE name = $name), '')".scalar<str>() catch { e => fail storage(e) }
+}
+
+pub fn set_setting(name: str, value: str) needs { sql.Db } fails { Error } {
+    run_sql(sql"INSERT INTO settings(name, value) VALUES($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value")?
+}
+
+/// The hours between which nothing is sent. The same hour twice means that there are none.
+pub fn night() -> (i64, i64) needs { sql.Db } fails { Error } {
+    (std.num.parse_i64(setting("night_from")?) ?? 22, std.num.parse_i64(setting("night_to")?) ?? 8)
+}
+
+// ---- Jobs: short work that a page asks for, done by another process ----
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Job { pub id: i64, pub kind: str, pub project_id: i64, pub state: str, pub result: str }
+
+pub const JOBS: [str; 4] = ["teams", "models", "read", "alert"]
+
+/// Asks for a job. One of the same kind that hasn't started yet is used instead.
+pub fn ask_job(kind: str, project: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { Error } {
+    if !is_one_of(kind, JOBS) { fail invalid("maint doesn't know that job.") }
+    let now = now_seconds()
+    run_sql(sql"DELETE FROM jobs WHERE made_at < ${now - 3600}")?
+    let waiting = sql"SELECT COALESCE((SELECT id FROM jobs WHERE kind = $kind AND project_id = $project AND state = 'waiting'), 0)".scalar<i64>() catch { e => fail storage(e) }
+    if waiting > 0 { return waiting }
+    run_sql(sql"INSERT INTO jobs(kind, project_id, state, made_at) VALUES($kind, $project, 'waiting', $now)")?
+    sql"SELECT max(id) FROM jobs".scalar<i64>() catch { e => fail storage(e) }
+}
+
+pub fn get_job(id: i64) -> Job needs { sql.Db } fails { Error } {
+    let found = sql"SELECT id, kind, project_id, state, result FROM jobs WHERE id = $id".query_opt<Job>() catch { e => fail storage(e) }
+    let .Some(j) = found else { fail Error.NotFound { message: "That took too long. Try again." } }
+    j
+}
+
+pub fn waiting_jobs() -> Vec<Job> needs { sql.Db } fails { Error } {
+    sql"SELECT id, kind, project_id, state, result FROM jobs WHERE state = 'waiting' ORDER BY id LIMIT 4".query_as<Job>() catch { e => fail storage(e) }
+}
+
+pub fn mark_job(id: i64, state: str, result: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDATE jobs SET state = $state, result = $result WHERE id = $id")? }

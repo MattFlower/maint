@@ -51,7 +51,7 @@ priv struct GraphError { message: str = "" }
 @derive(std.Json)
 priv struct GraphReply<T: Discard> { data: Option<T> = .None, errors: Vec<GraphError> = [] }
 @derive(std.Json)
-priv struct TeamNode { id: str, key: str }
+pub struct TeamNode { pub id: str, pub key: str, pub name: str = "" }
 @derive(std.Json)
 priv struct TeamNodes { nodes: Vec<TeamNode> = [] }
 @derive(std.Json)
@@ -79,10 +79,15 @@ priv fn graphql(url: str, key: str, query: str, variables: str) -> str needs { W
     r.body
 }
 
-priv fn find_team(url: str, key: str, team: str) -> str needs { Web } fails { Error } {
-    let json = graphql(url, key, "{ teams(first: 250) { nodes { id key } } }", "{}")?
+/// The teams that tickets can go to.
+pub fn list_teams(url: str, key: str) -> Vec<TeamNode> needs { Web } fails { Error } {
+    let json = graphql(url, key, "{ teams(first: 250) { nodes { id key name } } }", "{}")?
     let reply = std.json.decode<GraphReply<TeamData>>(json) catch { std.json.Bad { .. } => fail outside("The list of teams from ${host_of(url)} couldn't be read.") }
-    if reply.data is .Some(d) { for t in d.teams.nodes { if same_name(t.key, team) { return t.id.clone() } } }
+    if reply.data is .Some(d) { d.teams.nodes.clone() } else { [] }
+}
+
+priv fn find_team(url: str, key: str, team: str) -> str needs { Web } fails { Error } {
+    for t in list_teams(url, key)? { if same_name(t.key, team) { return t.id.clone() } }
     fail Error.NotFound { message: "${host_of(url)} has no team $team, or the key may not see it." }
 }
 

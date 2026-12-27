@@ -8,6 +8,8 @@ pub service Notifier {
     /// Sends an alert that repeats until someone acknowledges it, and returns its receipt.
     fn alert(title: str, message: str, link: str) -> str fails { Error }
     fn check(receipt: str) -> Receipt fails { Error }
+    /// Stops an alert from repeating.
+    fn cancel(receipt: str) fails { Error }
 }
 
 @derive(std.Json)
@@ -28,6 +30,10 @@ pub layer Notifier.Pushover(token: str, user: str): Notifier needs { Web } {
         let r = push_reply(Web.send(Request { url: "https://api.pushover.net/1/receipts/${url_part(receipt)}.json?token=${url_part(token)}" })?)?
         if r.acknowledged == 1 { .Acknowledged } else if r.expired == 1 { .Expired } else { .Waiting }
     }
+
+    fn cancel(receipt: str) fails { Error } {
+        let _ = push_reply(Web.send(Request { url: "https://api.pushover.net/1/receipts/${url_part(receipt)}/cancel.json", method: "POST", headers: ["Content-Type: application/json"], body: .Some("{\"token\":${std.json.encode(token)}}") })?)?
+    }
 }
 
 priv fn push_reply(r: Reply) -> PushReply fails { Error } {
@@ -36,11 +42,9 @@ priv fn push_reply(r: Reply) -> PushReply fails { Error } {
     p
 }
 
-priv const NIGHT_FROM: i64 = 22
-priv const NIGHT_TO: i64 = 8
-
-/// Whether it is night, for a clock that is `offset` seconds ahead of UTC.
-pub fn is_night(t: std.time.Timestamp, offset: i64) -> bool {
+/// Whether it is night, for a clock that is `offset` seconds ahead of UTC. Night lasts from one
+/// hour to another, and there is none if they are the same.
+pub fn is_night(t: std.time.Timestamp, offset: i64, from: i64, to: i64) -> bool {
     let hour = std.time.at_offset(t, offset).time.hour.to_i64()
-    hour >= NIGHT_FROM || hour < NIGHT_TO
+    if from <= to { hour >= from && hour < to } else { hour >= from || hour < to }
 }

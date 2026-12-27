@@ -20,6 +20,8 @@ BIND=127.0.0.1
 MODEL="Qwen4-35B-A3B-8bit"
 MODEL_URL=""
 PTRACK_URL=""
+HOSTS=""
+SITE_URL=""
 # shellcheck source=/dev/null
 if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
 
@@ -30,27 +32,34 @@ usage() {
   cat <<'EOF'
 usage: maint-mini COMMAND
 
-  install --model-url URL [--model NAME] [--ptrack URL] [--lan | --local] [--port N] [--image IMAGE]
+  install --model-url URL [--model NAME] [--ptrack URL] [--url URL] [--lan | --local] [--host NAME]...
+          [--port N] [--image IMAGE]
                     set up maint and start it now and at every login
                     --model-url  where the model is, such as http://10.0.0.5:8989/v1
                     --model      which model to use
                     --ptrack     file tickets in the ptrack at this address, not in Linear
+                    --url        the address you open maint at, such as https://maint.example.com,
+                                 if a proxy serves it. Alerts on your phone link to it.
                     --lan        let other computers on your network open it
                     --local      this Mac only, which is how it starts out
+                    --host       another name it may be opened under
+  user add NAME     give someone a login (also: password NAME, remove NAME, list)
   secret set NAME   store a key: omlx, ptrack or linear, pushover-token, pushover-user, github
   secret list       show which keys there are, not what they are
-  project add NAME --repo OWNER/NAME --team KEY
-                    watch a project (also: project list, project remove NAME)
-  scan NAME [--dry-run] [--only SUBJECT]
-                    look at a project now
-  instructions NAME show how maint understands a project's MAINT.md
-  alerts test       send a test alert to your phone
   update            back up, then switch to the newest image
   start | stop      start it, or stop it until the next start
   status | logs     see how it is doing
   backup [FILE]     copy the database, by default into ~/.maint/backups
   restore FILE      replace the database with a backup
   uninstall         remove the container and login item, and keep the data and keys
+
+Everything else can be done in the browser. These do the same from here:
+  project add NAME --repo OWNER/NAME --team KEY
+                    watch a project (also: project list, start NAME, stop NAME, remove NAME)
+  scan NAME [--dry-run] [--only SUBJECT]
+                    look at a project now
+  instructions NAME show how maint understands what you ask for in a project
+  alerts test       send a test alert to your phone
 EOF
 }
 
@@ -74,7 +83,7 @@ need_running() {
 save_config() {
   {
     say "# Settings for maint-mini. Run 'maint-mini start' after changing them."
-    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nMODEL=%q\nMODEL_URL=%q\nPTRACK_URL=%q\n' "$IMAGE" "$PORT" "$BIND" "$MODEL" "$MODEL_URL" "$PTRACK_URL"
+    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nMODEL=%q\nMODEL_URL=%q\nPTRACK_URL=%q\nHOSTS=%q\nSITE_URL=%q\n' "$IMAGE" "$PORT" "$BIND" "$MODEL" "$MODEL_URL" "$PTRACK_URL" "$HOSTS" "$SITE_URL"
   } > "$CONFIG"
 }
 
@@ -104,6 +113,7 @@ run_container() {
     --cpus 2 --memory 1G \
     --publish "$BIND:$PORT:7879" --volume "$VOLUME:/data" --volume "$SECRETS:/secrets:ro" \
     --env "TZ=${zone:-UTC}" --env "MAINT_MODEL=$MODEL" --env "MAINT_MODEL_URL=$MODEL_URL" --env "MAINT_PTRACK_URL=$PTRACK_URL" \
+    --env "MAINT_HOSTS=$HOSTS" --env "MAINT_URL=$SITE_URL" \
     "$IMAGE" >/dev/null
 }
 
@@ -171,13 +181,31 @@ keep_running() {
   else run_container; fi
 }
 
+# maint only answers under names it knows, which keeps other websites from talking to it.
+add_host() {
+  case "$1" in ""|*[!A-Za-z0-9.-]*) die "--host takes a plain name or IPv4 address" ;; esac
+  case ",$HOSTS," in *",$1,"*) ;; *) HOSTS="${HOSTS:+$HOSTS,}$1" ;; esac
+}
+
+# The names this Mac has on the network.
+add_own_hosts() {
+  local name port
+  name="$(scutil --get LocalHostName 2>/dev/null || true)"
+  if [ -n "$name" ]; then add_host "$name.local"; add_host "$name"; fi
+  for port in $(ifconfig -l); do
+    case "$port" in en*) name="$(ipconfig getifaddr "$port" 2>/dev/null || true)"; if [ -n "$name" ]; then add_host "$name"; fi ;; esac
+  done
+}
+
 is_url() { case "$1" in http://?*|https://?*) ;; *) return 1 ;; esac; case "$1" in *[!A-Za-z0-9.:/_-]*) return 1 ;; esac; }
 
 install_it() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --lan) BIND=0.0.0.0 ;;
-      --local) BIND=127.0.0.1 ;;
+      --lan) BIND=0.0.0.0; add_own_hosts ;;
+      --local) BIND=127.0.0.1; HOSTS="" ;;
+      --host) [ $# -ge 2 ] || die "--host needs a name"; add_host "$2"; shift ;;
+      --url) [ $# -ge 2 ] || die "--url needs an address"; is_url "$2" || die "--url needs an address such as https://maint.example.com"; SITE_URL="${2%/}"; shift ;;
       --model-url) [ $# -ge 2 ] || die "--model-url needs an address"; is_url "$2" || die "--model-url needs an address such as http://10.0.0.5:8989/v1"; MODEL_URL="${2%/}"; shift ;;
       --model) [ $# -ge 2 ] || die "--model needs a name"; MODEL="$2"; shift ;;
       --ptrack) [ $# -ge 2 ] || die "--ptrack needs an address"; is_url "$2" || die "--ptrack needs an address such as https://ptrack.example.com"; PTRACK_URL="${2%/}"; shift ;;
@@ -188,6 +216,8 @@ install_it() {
     shift
   done
   case "$PORT" in ""|*[!0-9]*) die "--port needs a number" ;; esac
+  # Whatever else changed, the address in the alerts has to work.
+  if [ -n "$SITE_URL" ]; then local site="${SITE_URL#*://}"; site="${site%%/*}"; add_host "${site%%:*}"; fi
   [ -n "$MODEL_URL" ] || die "install needs --model-url, such as http://10.0.0.5:8989/v1. Use an IP address, because containers don't know the names of computers on your network."
   [ "$(uname -m)" = arm64 ] || die "Apple Container needs a Mac with Apple silicon."
   need_container
@@ -207,6 +237,7 @@ install_it() {
   for key in omlx "$tracker" pushover-token pushover-user; do
     [ -s "$SECRETS/$key" ] || say "Still needed: $SELF secret set $key"
   done
+  [ -n "$(in_maint user list)" ] || say "Make your login with: $SELF user add NAME"
 }
 
 secret() {
@@ -231,6 +262,13 @@ secret() {
 in_maint() {
   need_running
   container exec "$NAME" maint "$@"
+}
+
+manage_users() {
+  need_running
+  local flags=(--interactive)
+  if [ -t 0 ]; then flags+=(--tty); fi
+  container exec "${flags[@]}" "$NAME" maint user "$@"
 }
 
 # Checks a database file without leaving SQLite's helper files next to it.
@@ -283,6 +321,7 @@ command="${1:-help}"
 case "$command" in
   install) install_it "$@" ;;
   secret) secret "$@" ;;
+  user) manage_users "$@" ;;
   project|scan|instructions|alerts) in_maint "$command" "$@" ;;
   update) update ;;
   start) start ;;

@@ -1,0 +1,278 @@
+/// The browser's side of maint: what it may ask for, and who may ask. Everything here is quick,
+/// because one request is answered at a time. Work that takes longer becomes a job.
+namespace maint
+
+priv const COOKIE: str = "maint"
+
+@derive(std.Json)
+priv struct Failure { error: str }
+@derive(std.Json)
+priv struct Done { ok: bool }
+@derive(std.Json)
+priv struct Made { id: i64 }
+@derive(std.Json)
+priv struct SessionInfo { me: Option<str>, logins: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignInBody { name: str, password: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NewProject { name: str, repo: str, team: str, instructions: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AnswerBody { answer: str, days: i64 = 0 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobBody { kind: str, project: i64 = 0 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SettingsBody { model: Option<str> = .None, night_from: Option<i64> = .None, night_to: Option<i64> = .None }
+
+/// A project as the list shows it.
+@derive(std.Json)
+priv struct ProjectCard {
+    id: i64
+    name: str
+    repo: str
+    folder: str
+    team: str
+    live: bool
+    busy: bool
+    /// maint will look at it as soon as it can.
+    asked: bool
+    checked_at: i64
+    next_at: i64
+    failure: str
+    /// Tickets it would file, for one that isn't live, and those it filed.
+    planned: i64
+    filed: i64
+    last_filed_at: i64
+    waiting: i64
+}
+
+@derive(std.Json)
+priv struct Overview { me: str, projects: Vec<ProjectCard>, alerts: Vec<AlertRow>, model: str, night_from: i64, night_to: i64, tracker: str }
+
+@derive(std.Json)
+priv struct Detail {
+    project: ProjectCard
+    instructions: str
+    file_text: str
+    /// How maint understands them. Nothing until the model has read them.
+    reading: Option<Instructions>
+    decisions: Vec<DecisionRow>
+    tickets: Vec<TicketNote>
+}
+
+priv const ROUTES: [(http.Method, str); 19] = [
+    (.Get, "/"),
+    (.Get, "/health"),
+    (.Get, "/app.css"),
+    (.Get, "/app.js"),
+    (.Get, "/favicon.svg"),
+    (.Get, "/projects/{id}"),
+    (.Get, "/alerts/{id}"),
+    (.Get, "/api/session"),
+    (.Post, "/api/session"),
+    (.Delete, "/api/session"),
+    (.Get, "/api/overview"),
+    (.Post, "/api/projects"),
+    (.Get, "/api/projects/{id}"),
+    (.Patch, "/api/projects/{id}"),
+    (.Delete, "/api/projects/{id}"),
+    (.Post, "/api/projects/{id}/look"),
+    (.Post, "/api/alerts/{id}"),
+    (.Post, "/api/jobs"),
+    (.Get, "/api/jobs/{id}"),
+]
+priv const SETTINGS_ROUTE: u32 = 19
+
+/// Serves maint. Besides localhost it answers browsers under the names in `hosts`. `model` and
+/// `tracker` are what maint uses unless the owner chose otherwise.
+pub layer Site(hosts: Vec<str>, model: str, tracker: str): http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() { b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32(), http.RoutePolicy {})? }
+        b.add(.Patch, "/api/settings", SETTINGS_ROUTE, http.RoutePolicy {})?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // Whoever checks that maint is alive may use any name for this server.
+        if req.route_id() == 1 {
+            let fine = (try list_projects()).ok().is_some()
+            return http.Response.text(if fine { 200 } else { 503 }, if fine { "maint is running.\n" } else { "maint can't read its database.\n" }).with_header("Cache-Control", "no-store")
+        }
+        if !is_trusted(req, hosts) { return refusal(403, "maint only answers requests from its own page. To open it under another name, add that name to MAINT_HOSTS.") }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = try { respond(req, model, tracker)? } catch {
+            Error.NotFound { message } => refusal(404, message)
+            Error.Invalid { message } => refusal(422, message)
+            Error.Denied { message } => refusal(401, message)
+            Error.Outside { message } => refusal(500, message)
+            Error.Storage { message } => refusal(500, message)
+        }
+        answer
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    }
+}
+
+priv fn refusal(status: u16, message: str) -> http.Response { http.Response.json(status, Failure { error: message.clone() }) }
+priv fn page(move text: str, kind: str) -> http.Response { http.Response.text(200, text).with_content_type(kind) }
+priv fn done() -> http.Response { http.Response.json(200, Done { ok: true }) }
+
+/// maint must not answer other websites open in the same browser. The Host check stops DNS
+/// rebinding, and the Origin check stops cross-site writes.
+priv fn is_trusted(req: http.Request, hosts: [str]) -> bool {
+    let host = req.header("host") ?? ""
+    let colon = host.find(":") ?? host.len()
+    let name = std.text.ascii_lower_str(host[..colon].clone())
+    if name != "localhost" && name != "127.0.0.1" && !is_one_of(name, hosts) { return false }
+    match req.header("origin") {
+        .Some(origin) => origin == "http://$host" || origin == "https://$host",
+        .None => true,
+    }
+}
+
+/// The names in a list such as "maint.example.com, 10.0.0.5".
+pub fn parse_hosts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let name = std.text.ascii_lower_str(part.trim())
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+/// The cookie that keeps a browser signed in. An empty token removes it.
+priv fn session_cookie(req: http.Request, token: str) -> str fails { Error } {
+    let options = http.CookieOptions {
+        // A Secure cookie would be lost over plain HTTP, which is how maint is served without a proxy.
+        secure: (req.header("origin") ?? "").starts_with("https://"),
+        same_site: .Strict,
+        max_age: .Some(if token.is_empty() { 0 } else { SESSION_SECONDS.to_u64() }),
+    }
+    match http.Cookie.format(COOKIE, token, options) {
+        .Some(text) => text,
+        .None => fail outside("The sign-in cookie couldn't be made."),
+    }
+}
+
+priv fn body<T: std.Json>(req: http.Request) -> T fails { Error } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch { e => fail invalid("The request body isn't valid: ${std.text.show(e)}") }
+}
+
+priv fn id_param(req: http.Request) -> i64 fails { Error } {
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? 0
+    if id <= 0 { fail Error.NotFound { message: "There is nothing at this address." } }
+    id
+}
+
+/// The model that maint uses, which the owner may have chosen in the browser.
+pub fn chosen_model(otherwise: str) -> str needs { sql.Db } fails { Error } {
+    let chosen = setting("model")?
+    if chosen.is_empty() { otherwise.clone() } else { chosen }
+}
+
+priv fn count_of(q: sql.Query) -> i64 needs { sql.Db } fails { Error } { q.scalar<i64>() catch { e => fail storage(e) } }
+
+priv fn card(p: Project) -> ProjectCard needs { sql.Db } fails { Error } {
+    let id = p.id
+    let next = p.started_at + (if p.failure.is_empty() { EVERY } else { RETRY })
+    if next_decision(id, p.started_at)? is .Some(at) && at < next { next = at }
+    ProjectCard {
+        id,
+        name: p.name.clone(),
+        repo: p.repo.clone(),
+        folder: p.folder.clone(),
+        team: p.team.clone(),
+        live: p.live,
+        busy: p.busy,
+        asked: p.started_at == 0 && !p.busy,
+        checked_at: p.worked_at,
+        next_at: if p.live || !p.failure.is_empty() { next } else { 0 },
+        failure: p.failure.clone(),
+        planned: count_of(sql"SELECT count(*) FROM tickets WHERE project_id = $id AND identifier = ''")?,
+        filed: count_of(sql"SELECT count(*) FROM tickets WHERE project_id = $id AND identifier <> ''")?,
+        last_filed_at: count_of(sql"SELECT COALESCE((SELECT max(made_at) FROM tickets WHERE project_id = $id AND identifier <> ''), 0)")?,
+        waiting: count_of(sql"SELECT count(*) FROM decisions WHERE project_id = $id AND action = 'Action.Wait'")?,
+    }
+}
+
+priv fn overview(me: str, model: str, tracker: str) -> Overview needs { sql.Db } fails { Error } {
+    let projects: Vec<ProjectCard> = []
+    for p in list_projects()? { projects.push(card(p)?) }
+    let (from, to) = night()?
+    let alerts: Vec<AlertRow> = []
+    // The receipt lets whoever has it stop an alert, so it stays here.
+    for a in list_alerts()? { alerts.push(AlertRow { receipt: "", ..a.clone() }) }
+    Overview { me: me.clone(), projects, alerts, model: chosen_model(model)?, night_from: from, night_to: to, tracker: tracker.clone() }
+}
+
+priv fn detail(id: i64, model: str) -> Detail needs { sql.Db } fails { Error } {
+    let p = project_by_id(id)?
+    let text = p.asks()
+    let reading: Option<Instructions> = if text.trim().is_empty() { .Some(Instructions {}) } else { cached_instructions(id, reading_key(text, chosen_model(model)?))? }
+    Detail { project: card(p)?, instructions: p.instructions.clone(), file_text: p.file_text.clone(), reading, decisions: list_decisions(id)?, tickets: list_tickets(id)? }
+}
+
+priv fn change_settings(s: SettingsBody) needs { sql.Db } fails { Error } {
+    for h in [s.night_from ?? 0, s.night_to ?? 0] { if h < 0 || h > 23 { fail invalid("An hour is a number from 0 to 23.") } }
+    if s.model is .Some(m) {
+        if m.trim().is_empty() || m.len() > 200 { fail invalid("Choose a model.") }
+        set_setting("model", m.trim())?
+    }
+    if s.night_from is .Some(h) { set_setting("night_from", "$h")? }
+    if s.night_to is .Some(h) { set_setting("night_to", "$h")? }
+}
+
+priv fn respond(req: http.Request, model: str, tracker: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Error } {
+    let person: Option<Person> = match http.Cookie.get(req.header("cookie") ?? "", COOKIE) { .Some(token) => find_person(token)?, .None => .None }
+    // What anyone may see: the page itself, which holds no data, and the way in.
+    match req.route_id() {
+        0 | 5 | 6 => return page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
+        2 => return page(PAGE_CSS.clone(), "text/css; charset=utf-8"),
+        3 => return page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
+        4 => return page(FAVICON.clone(), "image/svg+xml"),
+        7 => {
+            let me: Option<str> = if person is .Some(p) { .Some(p.name.clone()) } else { .None }
+            return http.Response.json(200, SessionInfo { me, logins: !list_logins()?.is_empty() })
+        }
+        8 => {
+            let input = body<SignInBody>(req)?
+            let token = sign_in(input.name, input.password)?
+            return done().with_header("Set-Cookie", session_cookie(req, token)?)
+        }
+        _ => (),
+    }
+    let .Some(me) = person else { fail denied("Sign in first.") }
+    match req.route_id() {
+        9 => { sign_out(me)?; done().with_header("Set-Cookie", session_cookie(req, "")?) }
+        10 => http.Response.json(200, overview(me.name, model, tracker)?),
+        11 => {
+            let n = body<NewProject>(req)?
+            http.Response.json(201, Made { id: create_project(n.name, n.repo, n.team, n.instructions)?.id })
+        }
+        12 => http.Response.json(200, detail(id_param(req)?, model)?),
+        13 => {
+            let id = id_param(req)?
+            change_project(id, body<ProjectPatch>(req)?)?
+            done()
+        }
+        14 => { let p = project_by_id(id_param(req)?)?; remove_project(p.id)?; done() }
+        15 => { look_soon(id_param(req)?)?; done() }
+        16 => {
+            let a = body<AnswerBody>(req)?
+            answer_alert(id_param(req)?, me.name, a.answer, a.days)?
+            done()
+        }
+        17 => {
+            let j = body<JobBody>(req)?
+            http.Response.json(201, Made { id: ask_job(j.kind, j.project)? })
+        }
+        18 => http.Response.json(200, get_job(id_param(req)?)?),
+        SETTINGS_ROUTE => { change_settings(body<SettingsBody>(req)?)?; done() }
+        _ => fail Error.NotFound { message: "There is nothing at this address." },
+    }
+}

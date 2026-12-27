@@ -23,7 +23,9 @@ priv fn set_all(state: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDAT
 priv fn prepare() -> Project needs { sql.Db, std.sys.Clock } fails { Error } {
     migrate()?
     run_sql(sql"CREATE TABLE fake_tickets(id TEXT PRIMARY KEY, state TEXT NOT NULL, notes INTEGER NOT NULL, body TEXT NOT NULL)")?
-    add_project("app", "/nowhere", "", "APP")?
+    let p = add_project("app", "/nowhere", "", "APP")?
+    change_project(p.id, ProjectPatch { live: .Some(true) })?
+    project_by_id(p.id)?
 }
 
 /// One run about libfoo, with a model that wants to go to `target`.
@@ -101,17 +103,21 @@ test "a ticket repeats the instructions and keeps outside text apart" {
 
 test "night is from 22 to 8, where maint runs" {
     let noon = at("2026-12-26T12:00:00Z")
-    assert !is_night(noon, 0)
-    assert is_night(noon, 10 * 3600)
-    assert is_night(at("2026-12-26T07:59:00Z"), 0)
-    assert !is_night(at("2026-12-26T08:00:00Z"), 0)
-    assert is_night(noon, -5 * 3600)
+    assert !is_night(noon, 0, 22, 8)
+    assert is_night(noon, 10 * 3600, 22, 8)
+    assert is_night(at("2026-12-26T07:59:00Z"), 0, 22, 8)
+    assert !is_night(at("2026-12-26T08:00:00Z"), 0, 22, 8)
+    assert is_night(noon, -5 * 3600, 22, 8)
+    // The owner can move it, within a day or over midnight, or have none.
+    assert is_night(noon, 0, 9, 17) && !is_night(noon, 0, 13, 17)
+    assert !is_night(at("2026-12-26T00:00:00Z"), 0, 0, 0)
 }
 
 /// A phone that remembers what it got in the test's database.
 layer Notifier.Fake(answer: Receipt): Notifier needs { sql.Db } {
     fn alert(title: str, message: str, link: str) -> str fails { Error } { run_sql(sql"INSERT INTO fake_tickets(id, state, notes, body) VALUES(lower(hex(randomblob(8))), 'push', 0, $title)")?; "r1" }
     fn check(receipt: str) -> Receipt fails { Error } { answer }
+    fn cancel(receipt: str) fails { Error } { run_sql(sql"INSERT INTO fake_tickets(id, state, notes, body) VALUES(lower(hex(randomblob(8))), 'canceled', 0, $receipt)")? }
 }
 
 test "alerts wait at night, repeat until acknowledged, and then stop" {
@@ -230,7 +236,7 @@ test "removing a project removes what belongs to it" {
     }
 }
 
-test "an open ticket is taken back once MAINT.md forbids it, and comes back when it may" {
+test "an open ticket is taken back once an instruction forbids it, and comes back when it may" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let p = prepare()?
         let hands_off = Instructions { rules: [Rule { subject: "libfoo", never: true, sentence: CAP_TEXT }] }
@@ -255,7 +261,7 @@ test "a conflict takes back the ticket that asked for the fix" {
     }
 }
 
-test "a package is taken out of a lockfile's ticket once MAINT.md forbids it" {
+test "a package is taken out of a lockfile's ticket once an instruction forbids it" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let p = prepare()?
         let _ = lock_run(p, ["liba", "libb"], "1.4.0")?

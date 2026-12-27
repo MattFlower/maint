@@ -1,0 +1,326 @@
+/// Tests for previews, answers to alerts, logins, and what the browser may ask for.
+namespace maint
+
+/// What the tests below do about libfoo: one run over a project as it is in the database.
+priv fn run_now(p: Project, s: Subject, read: Instructions, target: str) -> Run needs { sql.Db, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Error } {
+    one_run(project_by_id(p.id)?, s, read, target, false)?
+}
+
+priv fn set_live(p: Project, live: bool) needs { sql.Db } fails { Error } { change_project(p.id, ProjectPatch { live: .Some(live) })? }
+
+test "a preview files nothing, and starting it files exactly what it showed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        set_live(p, false)?
+        for _ in 0..2 { let _ = run_now(p, foo("1.2.0"), Instructions {}, "1.4.0")? }
+        assert count("fake_tickets")? == 0
+        assert list_tickets(p.id)?.len() == 1
+        // Another look after the instructions changed replaces what it showed before.
+        let _ = run_now(p, foo("1.2.0"), capped(), "1.2.3")?
+        assert list_tickets(p.id)?.len() == 1
+        assert list_tickets(p.id)?[0].body.contains(CAP_TEXT)
+        set_live(p, true)?
+        for _ in 0..2 { let _ = run_now(p, foo("1.2.0"), capped(), "1.4.0")? }
+        assert count("fake_tickets")? == 1
+        assert count("tickets WHERE target = '1.2.3' AND identifier = 'T-1'")? == 1
+    }
+}
+
+test "a project that was stopped leaves its open tickets alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let _ = run_now(p, foo("1.2.0"), Instructions {}, "1.2.4")?
+        set_live(p, false)?
+        let _ = run_now(p, foo("1.2.0"), Instructions {}, "1.4.0")?
+        assert count("fake_tickets WHERE notes = 0")? == 1
+        set_live(p, true)?
+        let _ = run_now(p, foo("1.2.0"), Instructions { rules: [] }, "1.4.0")?
+        assert count("fake_tickets")? == 1
+    }
+}
+
+test "nothing is filed when the owner changed something during the look" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        change_project(p.id, ProjectPatch { instructions: .Some("Leave libfoo alone.") })?
+        let _ = one_run(p, foo("1.2.0"), Instructions {}, "1.4.0", false)?
+        assert count("fake_tickets")? == 0
+        let _ = run_now(p, foo("1.2.0"), Instructions {}, "1.4.0")?
+        assert count("fake_tickets")? == 1
+    }
+}
+
+test "a ticket that never went out gets the newest version when it does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let _ = one_run(p, foo("1.2.0"), Instructions {}, "1.4.0", true)?
+        let newer = foo("1.2.0")
+        newer.releases.push(Release { version: "1.5.0", age_hours: .Some(1) })
+        for _ in 0..2 { let _ = one_run(p, newer, Instructions {}, "1.5.0", false)? }
+        assert count("fake_tickets")? == 1
+        assert count("tickets WHERE target = '1.5.0'")? == 1
+    }
+}
+
+test "allowing a fix files it once, without a model, and the alert ends with the problem" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let s = Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") }
+        let _ = run_now(p, s, capped(), "1.4.0")?
+        let a = open_alerts()?[0].clone()
+        assert a.target == "1.2.4" && a.instruction == CAP_TEXT
+        answer_alert(a.id, "ada", "allow", 0)?
+        assert project_by_id(p.id)?.started_at == 0
+        for _ in 0..3 { let _ = run_now(p, s, capped(), "1.4.0")? }
+        assert open_alerts()?.is_empty()
+        assert count("fake_tickets WHERE body LIKE '%as an exception%' AND body LIKE '%1.2.4%'")? == 1
+        assert count("fake_tickets")? == 1
+        assert count("tickets WHERE priority = 1 AND target = '1.2.4'")? == 1
+        // It holds for this vulnerability only.
+        let _ = run_now(p, Subject { vulnerabilities: [critical("1.2.4"), Vulnerability { id: "CVE-9", severity: "critical", fixed_in: ["1.4.0"] }], ..foo("1.2.3") }, capped(), "1.4.0")?
+        assert open_alerts()?.len() == 1
+        let _ = skip_run(project_by_id(p.id)?, foo("1.2.4"), capped())?
+        assert list_alerts()?.is_empty()
+    }
+}
+
+test "changing the answer takes the ticket back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let s = Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") }
+        let _ = run_now(p, s, capped(), "1.4.0")?
+        let id = open_alerts()?[0].id
+        answer_alert(id, "ada", "allow", 0)?
+        let _ = run_now(p, s, capped(), "1.4.0")?
+        answer_alert(id, "ada", "keep", 30)?
+        for _ in 0..2 { let _ = run_now(p, s, capped(), "1.4.0")? }
+        assert count("fake_tickets WHERE notes = 1")? == 1
+        assert open_alerts()?.is_empty()
+    }
+}
+
+test "an accepted risk comes back when its time is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide { std.sys.Clock.Test } {
+        let p = prepare()?
+        let s = Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") }
+        let _ = run_now(p, s, capped(), "1.4.0")?
+        answer_alert(open_alerts()?[0].id, "ada", "keep", 30)?
+        std.sys.Clock.Test.advance(std.time.seconds(29 * 86400))
+        let _ = run_now(p, s, capped(), "1.4.0")?
+        assert open_alerts()?.is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        for _ in 0..2 { let _ = run_now(p, s, capped(), "1.4.0")? }
+        assert open_alerts()?.len() == 1
+        assert count("fake_tickets")? == 0
+    } }
+}
+
+test "an allowed fix of an indirect package joins its lockfile's ticket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let read = Instructions { rules: [Rule { subject: "liba", never: true, sentence: "Never touch liba." }] }
+        let both: Vec<Subject> = []
+        for n in ["liba", "libb"] { both.push(Subject { name: n.clone(), source: "web/bun.lock", indirect: true, vulnerabilities: [critical("1.4.0")], ..foo("1.2.0") }) }
+        for i in 0..4 {
+            let run = Run {}
+            provide { Web.Offline, Model.Script([ticket("1.4.0")], FINE), Tracker.Fake(false) } { settle(project_by_id(p.id)?, nowhere(), "", read, both, true, mut run)? }
+            if i == 1 { answer_alert(open_alerts()?[0].id, "ada", "allow", 0)? }
+        }
+        assert count("fake_tickets")? == 1
+        assert count("fake_tickets WHERE notes = 1")? == 1
+        assert count("tickets WHERE target = 'liba@1.4.0 libb@1.4.0'")? == 1
+    }
+}
+
+test "a phone stops repeating what was answered or is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        for s in ["a", "b"] { raise_conflict(p.id, s, "c", "Title", "Message", "2.0", "Never.")? }
+        for a in open_alerts()? { set_alert(a.id, "sent", "r-${a.subject}")? }
+        answer_alert(open_alerts()?[0].id, "ada", "keep", 7)?
+        drop_alerts(p.id, "b")?
+        // Until the phone was told, the same problem again is the same alert.
+        assert list_alerts()?.len() == 1
+        let run = Run {}
+        for _ in 0..2 { provide { Notifier.Fake(.Waiting) } { deliver_alerts("https://maint.example", mut run)? } }
+        assert count("fake_tickets WHERE state = 'canceled'")? == 2
+        assert count("alerts")? == 1
+        assert settled_alerts()?.is_empty()
+    }
+}
+
+test "a preview sends no alerts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(12 * 3600))
+        let p = prepare()?
+        set_live(p, false)?
+        raise_alert(p.id, "s", "c", "Title", "Message")?
+        let run = Run {}
+        provide { Notifier.Fake(.Waiting) } { deliver_alerts("", mut run)? }
+        assert count("fake_tickets")? == 0
+        set_live(p, true)?
+        provide { Notifier.Fake(.Waiting) } { deliver_alerts("", mut run)? }
+        assert count("fake_tickets")? == 1
+    } }
+}
+
+test "what isn't needed any more is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let p = prepare()?
+        let _ = run_now(p, foo("1.2.0"), Instructions {}, "1.4.0")?
+        assert list_decisions(p.id)?.len() == 1
+        let run = Run {}
+        provide { Web.Offline, Model.Script([], FINE), Tracker.Fake(false) } { settle(project_by_id(p.id)?, nowhere(), "", Instructions {}, [], true, mut run)? }
+        assert list_decisions(p.id)?.is_empty()
+    }
+}
+
+test "instructions count wherever they are written" {
+    assert both_texts("", "") == ""
+    assert both_texts(" One. ", "") == "One."
+    assert both_texts("", "Two.\n") == "Two."
+    assert both_texts("One.", "Two.") == "One.\n\nTwo."
+}
+
+test "a preview is only looked at again when something changed" {
+    let p = Project { id: 1, name: "a", folder: "", repo: "o/a", team: "A", added_at: 0, started_at: 100_000, worked_at: 100_000, failure: "", live: false }
+    assert !is_due(p, .Some(1), 10_000_000)
+    assert is_due(Project { started_at: 0, ..p.clone() }, .None, 100_001)
+    assert is_due(Project { failure: "down", ..p.clone() }, .None, 100_000 + 1800)
+}
+
+// ---- The browser ----
+
+priv fn send(method: http.Method, path: str, cookie: str, json: str) -> http.TestRes needs { http.App } {
+    let r = http.TestReq.new(method, path).host("maint.example").header("Origin", "https://maint.example")
+    if !cookie.is_empty() { r = r.header("Cookie", "maint=$cookie") }
+    if !json.is_empty() { r = r.body_json(json) }
+    http.call_req(r)
+}
+
+/// Runs `check` with a maint that has the login "ada" and the session `token`.
+priv fn with_ada() -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Error } {
+    migrate()?
+    add_login("ada", "correct horse")?
+    sign_in("ada", "correct horse")?
+}
+
+test "without a login there is only the way in" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let token = with_ada()?
+        let p = create_project("app", "o/app", "APP", "")?
+        provide { Site(["maint.example"], "m", "ptrack") } {
+            for r in [(http.Method.Get, "/api/overview"), (.Get, "/api/projects/${p.id}"), (.Patch, "/api/projects/${p.id}"), (.Delete, "/api/projects/${p.id}"), (.Post, "/api/projects"), (.Post, "/api/projects/${p.id}/look"), (.Post, "/api/alerts/1"), (.Post, "/api/jobs"), (.Get, "/api/jobs/1"), (.Patch, "/api/settings"), (.Delete, "/api/session")] {
+                assert send(r.0, r.1, "", "{}").status == 401
+                assert send(r.0, r.1, "wrong", "{}").status == 401
+            }
+            assert send(.Get, "/", "", "").status == 200
+            assert send(.Get, "/api/session", "", "").body_text()? == "{\"me\":null,\"logins\":true}"
+            assert send(.Get, "/api/session", token, "").body_text()? == "{\"me\":\"ada\",\"logins\":true}"
+            assert send(.Get, "/api/overview", token, "").status == 200
+            assert send(.Post, "/api/session", "", r#"{"name":"ada","password":"wrong horse"}"#).status == 401
+            let signed_in = send(.Post, "/api/session", "", r#"{"name":"Ada","password":"correct horse"}"#)
+            assert signed_in.status == 200
+            let cookie = signed_in.header("set-cookie") ?? ""
+            assert cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Strict")
+            assert send(.Delete, "/api/session", token, "").status == 200
+            assert send(.Get, "/api/overview", token, "").status == 401
+        }
+    }
+}
+
+test "other websites get nothing, even with a session" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let token = with_ada()?
+        provide { Site(["maint.example"], "m", "ptrack") } {
+            let forged = http.TestReq.get("/api/overview").host("maint.example").header("Origin", "https://evil.example").header("Cookie", "maint=$token")
+            assert http.call_req(forged).status == 403
+            assert http.call_req(http.TestReq.get("/api/overview").host("evil.example").header("Cookie", "maint=$token")).status == 403
+            // Whoever checks that maint is alive may call it anything.
+            assert http.call_req(http.TestReq.get("/health").host("192.168.64.8:7879")).status == 200
+        }
+    }
+}
+
+test "five wrong passwords lock a login for a minute" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { std.sys.Clock.Test } {
+        let _ = with_ada()?
+        for _ in 0..5 { assert (try sign_in("ada", "wrong horse")).err() is .Some(Error.Denied { message }) && message.contains("don't match") }
+        assert (try sign_in("ada", "correct horse")).err() is .Some(Error.Denied { message }) && message.contains("Wait a minute")
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert find_person(sign_in("ada", "correct horse")?)?.is_some()
+        // A session ends after 30 days, and at once with a new password.
+        let token = sign_in("ada", "correct horse")?
+        reset_password("ada", "another horse")?
+        assert find_person(token)?.is_none()
+        token = sign_in("ada", "another horse")?
+        std.sys.Clock.Test.advance(std.time.seconds(SESSION_SECONDS + 1))
+        assert find_person(token)?.is_none()
+    } }
+}
+
+test "a project is added, configured and removed in the browser" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let token = with_ada()?
+        provide { Site(["maint.example"], "m", "ptrack") } {
+            let made = send(.Post, "/api/projects", token, r#"{"name":"App","repo":"https://github.com/o/app","team":"APP","instructions":"Leave libfoo alone."}"#)
+            assert made.status == 201
+            let p = find_project("app")?
+            assert p.repo == "o/app" && !p.live && p.instructions == "Leave libfoo alone." && p.started_at == 0
+            // The same name again doesn't change the first.
+            assert send(.Post, "/api/projects", token, r#"{"name":"app","repo":"o/other","team":"X"}"#).status == 422
+            assert send(.Post, "/api/projects", token, r#"{"name":"b","repo":"not a repo","team":"X"}"#).status == 422
+            assert find_project("app")?.repo == "o/app"
+
+            mark_started(p.id)?
+            mark_worked(p.id)?
+            assert send(.Patch, "/api/projects/${p.id}", token, r#"{"instructions":"Be careful."}"#).status == 200
+            assert project_by_id(p.id)?.instructions == "Be careful." && project_by_id(p.id)?.started_at == 0 && project_by_id(p.id)?.team == "APP"
+            let read = send(.Get, "/api/projects/${p.id}", token, "").body_text()?
+            assert read.contains("\"reading\":null") && read.contains("\"asked\":true")
+            keep_instructions(p.id, reading_key("Be careful.", "m"), Instructions {})?
+            assert send(.Get, "/api/projects/${p.id}", token, "").body_text()?.contains("\"reading\":{\"rules\":[]")
+
+            assert send(.Delete, "/api/projects/${p.id}", token, "").status == 200
+            assert send(.Get, "/api/projects/${p.id}", token, "").status == 404
+        }
+    }
+}
+
+test "answers, settings and jobs are checked before they are kept" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let token = with_ada()?
+        let p = create_project("app", "o/app", "APP", "")?
+        raise_conflict(p.id, "s", "c", "Title", "Message", "2.0", "Never.")?
+        raise_alert(p.id, "maint", "c", "Down", "Message")?
+        let ask = open_alerts()?[0].id
+        let notice = open_alerts()?[1].id
+        set_alert(ask, "sent", "secret-receipt")?
+        provide { Site(["maint.example"], "m", "ptrack") } {
+            assert !send(.Get, "/api/overview", token, "").body_text()?.contains("secret-receipt")
+            assert send(.Post, "/api/alerts/$ask", token, r#"{"answer":"seen"}"#).status == 422
+            assert send(.Post, "/api/alerts/$ask", token, r#"{"answer":"keep","days":0}"#).status == 422
+            assert send(.Post, "/api/alerts/$notice", token, r#"{"answer":"allow"}"#).status == 422
+            assert send(.Post, "/api/alerts/$ask", token, r#"{"answer":"keep","days":30}"#).status == 200
+            assert send(.Post, "/api/alerts/$notice", token, r#"{"answer":"seen"}"#).status == 200
+            assert open_alerts()?.is_empty()
+            assert list_alerts()?[1].answered_by == "ada"
+
+            assert send(.Patch, "/api/settings", token, r#"{"night_from":24}"#).status == 422
+            assert send(.Patch, "/api/settings", token, r#"{"night_from":0,"night_to":6,"model":"other"}"#).status == 200
+            assert night()? == (0, 6) && chosen_model("m")? == "other"
+
+            assert send(.Post, "/api/jobs", token, r#"{"kind":"rm -rf"}"#).status == 422
+            assert send(.Post, "/api/jobs", token, r#"{"kind":"teams"}"#).body_text()? == send(.Post, "/api/jobs", token, r#"{"kind":"teams"}"#).body_text()?
+            assert waiting_jobs()?.len() == 1
+        }
+    }
+}
+
+test "a piped password is the first line only" {
+    assert first_line("correct horse\n") == "correct horse"
+    assert first_line("correct horse\r\nsecond line\n") == "correct horse"
+    assert first_line("ends with a space \n") == "ends with a space "
+    assert first_line("no line break") == "no line break"
+    assert first_line("") == ""
+}

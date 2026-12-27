@@ -1,4 +1,4 @@
-/// The exact rules maint takes from `MAINT.md`. The prose stays the source: a rule only exists so
+/// The exact rules maint takes from the owner's instructions. The prose stays the source: a rule only exists so
 /// that code, and not a model's judgment, stops a ticket that goes against it.
 namespace maint
 
@@ -13,7 +13,7 @@ pub struct Rule {
     pub never: bool = false
     /// The rule doesn't hold while the installed version has a critical vulnerability.
     pub unless_critical: bool = false
-    /// The words in `MAINT.md` that the rule comes from.
+    /// The owner's words that the rule comes from.
     pub sentence: str
 }
 

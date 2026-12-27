@@ -32,7 +32,7 @@ Maint is written in [Blood](https://blood-lang.org). Why? Probably because langu
 
 # Tell it what you want
 
-Put a `MAINT.md` in a project and write down how you want it maintained, in your own words:
+Add a project in maint and write down how you want it maintained, in your own words:
 
 ```
 Don't upgrade past version 1.2.3 of libfoo.
@@ -41,13 +41,19 @@ Always upgrade to the newest Blood once it has been out for 24 hours. Don't wait
 we're on has a critical security vulnerability.
 ```
 
-What it says is binding. Code enforces the exact limits, whatever the model thinks. If an instruction stops a critical vulnerability from being fixed, maint sends an alert to your phone and leaves the decision to you. Without a `MAINT.md`, everything that is out of date gets a ticket.
+What you write is binding. maint shows beside each sentence what it took from it. Code enforces the exact limits, whatever the model thinks, and the model judges every ticket by the rest. Without instructions, everything that is out of date gets a ticket.
 
-A package that is only there because another one needs it gets no ticket for merely being old. Those with known vulnerabilities share one ticket for each lockfile.
+A new project starts as a preview: maint shows what it would file, and files nothing until you start it.
+
+If an instruction stops a critical vulnerability from being fixed, maint sends an alert to your phone. It opens a page where you allow the fix this once, or keep the instruction and accept the risk for some time.
+
+Instructions can also live in a `MAINT.md` in the repository, where they are reviewed like code. That file is optional, and what it says counts as well. When two instructions disagree, the stricter one decides.
+
+A package that is only there because another one needs it gets no ticket for merely being old. Those with known vulnerabilities share one ticket for each lockfile. A notice that nobody maintains a package any more isn't a vulnerability, so it changes nothing unless you ask for it.
 
 # Run it on a Mac mini
 
-This runs maint in [Apple Container](https://github.com/apple/container), using the image that GitHub builds from this repository. You need a Mac with Apple silicon, Apple Container (`brew install container`), and a model behind an OpenAI-compatible API, such as [oMLX](https://github.com/jundot/omlx). On the mini:
+This runs maint in [Apple Container](https://github.com/apple/container), using the image that GitHub builds from this repository. You need a Mac with Apple silicon, Apple Container (`brew install container`), and a model behind an OpenAI-compatible API, such as [oMLX](https://github.com/jundot/omlx).
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/MattFlower/maint/main/deploy/maint-mini
@@ -56,7 +62,7 @@ bash maint-mini install --model-url http://10.0.0.5:8989/v1 --ptrack https://ptr
 
 Use the model's IP address, because containers don't know the names of computers on your network. Leave `--ptrack` out to file tickets in Linear. This starts maint and adds a login item that starts it again after a restart or a crash.
 
-The script copies itself to `~/.maint/maint-mini`. Use that copy from then on, and give it the keys it asks for:
+The script copies itself to `~/.maint/maint-mini`. Use that copy from then on. Give it the keys it asks for, and make your login:
 
 ```sh
 ~/.maint/maint-mini secret set omlx
@@ -64,25 +70,29 @@ The script copies itself to `~/.maint/maint-mini`. Use that copy from then on, a
 ~/.maint/maint-mini secret set pushover-token
 ~/.maint/maint-mini secret set pushover-user
 ~/.maint/maint-mini secret set github        # only for private repositories
-~/.maint/maint-mini project add myapp --repo me/myapp --team APP
+~/.maint/maint-mini user add "Your name"
 ```
 
 The key for ptrack needs the permissions "Read", "Create and update issues" and "Create comments". The one for GitHub needs read access to the contents of the repositories.
 
+Then open http://localhost:7879, add a project, and send yourself a test alert under Settings.
+
+**From other computers:** `install --lan` lets your network open it. Behind an HTTPS proxy, add `--url https://maint.example.com`, so that maint answers under that name and alerts link to it.
+
 | Command | What it does |
 |---|---|
-| `project list`, `status` | show the projects, and how the last look at each went |
-| `scan NAME --dry-run` | shows what maint would do, without doing it |
-| `instructions NAME` | shows how maint understands a project's `MAINT.md` |
-| `alerts test` | sends a test alert to your phone, even at night |
+| `user add NAME`, `password NAME`, `remove NAME`, `list` | who can sign in |
+| `status` | shows the projects, and how the last look at each went |
 | `update` | backs up, then switches to the newest image |
 | `start`, `stop`, `logs` | what they say |
 | `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back |
 | `uninstall` | removes the container and the login item, and keeps the data and keys |
 
-maint looks at every project every 6 hours, and sooner when something it was waiting for is due. If it can't do its job for a day, for example because the model is gone, it sends an alert. Alerts wait until morning between 22:00 and 8:00.
+`maint-mini help` also lists what the browser can do, for scripts.
 
-Settings are in `~/.maint/mini.conf`. Keys are files in `~/.maint/secrets` that only your account can read. To use another model, run `install --model NAME`.
+maint looks at every project every 6 hours, and sooner when something it was waiting for is due. If it can't do its job for a day, for example because the model is gone, it sends an alert. Alerts wait until morning between 22:00 and 8:00, or whatever you choose under Settings.
+
+What `install` was told is in `~/.maint/mini.conf`. Keys are files in `~/.maint/secrets` that only your account can read. The browser never shows them.
 
 # Work on it
 
@@ -94,6 +104,6 @@ blood build maint.main -o bin/maint
 bin/maint scan ~/code/myapp --dry-run
 ```
 
-`model_tests.blood` holds the cases that a model has to get right every time. They need the real model and take about 5 minutes: `MAINT_MODEL=NAME BLOOD_NO_VERDICT_CACHE=1 blood test --tag model --show-output`.
+`model_tests.blood` holds the cases that a model has to get right every time. They need the real model and take about 8 minutes: `MAINT_MODEL=NAME BLOOD_NO_VERDICT_CACHE=1 blood test --tag model --show-output`.
 
 Every push to `main` is tested, built and published as `ghcr.io/mattflower/maint:latest` for arm64. To build the image yourself, run `container build --cpus 6 --memory 8G -t maint:dev .`, because Apple's builder barely moves with its usual 2 GB, and then `deploy/maint-mini install --image maint:dev --model-url URL`.

@@ -24,6 +24,22 @@ pub fn has_model(url: str, name: str, key: str) -> bool needs { Web } {
     r.status == 200 && r.body.replace(" ", "").contains("\"id\":${std.json.encode(name)}")
 }
 
+@derive(std.Json)
+priv struct ModelName { id: str }
+@derive(std.Json)
+priv struct ModelNames { data: Vec<ModelName> = [] }
+
+/// The models that the server at `url` offers.
+pub fn list_models(url: str, key: str) -> Vec<str> needs { Web } fails { Error } {
+    let r = Web.send(Request { url: "$url/models", headers: ["Authorization: Bearer $key"], seconds: 20 })?
+    if r.status != 200 { fail outside("The model server at ${host_of(url)} answered ${r.status}.") }
+    let all = std.json.decode<ModelNames>(r.body) catch { std.json.Bad { .. } => fail outside("The list of models from ${host_of(url)} couldn't be read.") }
+    let out: Vec<str> = []
+    for m in all.data { out.push(m.id.clone()) }
+    out.sort()
+    out
+}
+
 pub layer Model.OpenAi(url: str, name: str, key: str): Model needs { Web, std.sys.Clock } {
     fn chat(messages: [str], tools: str) -> Answer fails { Error } {
         let body = "{\"model\":${std.json.encode(name)},\"temperature\":0.2,\"max_tokens\":6000,\"tool_choice\":\"auto\",\"tools\":$tools,\"messages\":["

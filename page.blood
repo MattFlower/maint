@@ -1,0 +1,602 @@
+/// The browser interface. Blood can't embed files, so the page, its styles and its script are
+/// raw strings here and the binary needs nothing beside it.
+///
+/// Its signs are those of a workshop, and each has one meaning. A red ring is a limit that code
+/// enforces, a blue disc is something maint looks after, a dashed ring is left to the model's
+/// judgment, and yellow is only for what the owner has to decide.
+namespace maint
+
+const FAVICON: str = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="16" fill="#005387"/><g transform="rotate(45 16 16)" fill="#fff"><rect x="13.6" y="13" width="4.8" height="14" rx="2.4"/><path d="M10 5.2v5.3a6 6 0 0 0 12 0V5.2l-3.6 1.6v4h-4.8v-4Z"/></g></svg>"###
+
+const PAGE_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>maint</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header id="bar" hidden></header>
+<main id="main" tabindex="-1"></main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<noscript>maint needs JavaScript.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>
+"###
+
+const PAGE_CSS: str = r###"
+:root {
+  --ground: #e1e5e4; --sheet: #fafbfa; --sunk: #eef1f0; --ink: #1c2630; --soft: #55626c; --rule: #c3cbca;
+  --blue: #005387; --on-blue: #fff; --red: #a8221c; --yellow: #f9a800; --on-yellow: #1a1300;
+  --sign: "DIN Alternate", "Bahnschrift", "DIN 2014", "Helvetica Neue", Arial, sans-serif;
+  --text: "Helvetica Neue", "Segoe UI", Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #151b20; --sheet: #1e262c; --sunk: #263037; --ink: #e5eaeb; --soft: #9fabb2; --rule: #37434b;
+    --blue: #74b8e8; --on-blue: #0b1a26; --red: #f28b80; --yellow: #f9b52b;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--ground); color: var(--ink); font: 15px/1.5 var(--text); }
+h1, h2, h3, p, ul { margin: 0; padding: 0; font-weight: inherit; font-size: inherit; }
+ul { list-style: none; }
+a { color: var(--blue); text-underline-offset: 2px; }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+#bar, #main { max-width: 860px; margin: 0 auto; padding: 0 20px; }
+#bar { display: flex; align-items: center; gap: 22px; padding-top: 18px; padding-bottom: 18px; }
+#bar a { color: var(--ink); text-decoration: none; }
+#bar nav { display: flex; gap: 18px; flex: 1; }
+#bar nav a[aria-current] { box-shadow: 0 3px 0 var(--blue); }
+.brand { display: flex; align-items: center; gap: 9px; font: 700 22px/1 var(--sign); }
+.brand img { width: 26px; height: 26px; }
+#main { padding-bottom: 80px; outline: none; }
+
+.head { display: flex; align-items: flex-start; gap: 16px; margin: 14px 0 22px; }
+.head > div { flex: 1; min-width: 0; }
+h1 { font: 700 34px/1.1 var(--sign); overflow-wrap: anywhere; }
+h2 { font: 700 21px/1.2 var(--sign); }
+.about { margin-top: 6px; color: var(--soft); overflow-wrap: anywhere; }
+.bad { color: var(--red); }
+.sheet { background: var(--sheet); border-radius: 4px; margin-bottom: 22px; }
+.sheet > header { display: flex; align-items: center; gap: 12px; padding: 18px 22px 0; }
+.sheet > header h2 { flex: 1; }
+.pad { padding: 14px 22px 20px; }
+.quiet { color: var(--soft); max-width: 66ch; }
+
+.btn { padding: 8px 15px; border-radius: 4px; border: 1px solid var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
+.btn:hover { border-color: var(--ink); background: var(--sunk); }
+.btn.main { background: var(--blue); border-color: var(--blue); color: var(--on-blue); font-weight: 600; }
+.btn.main:hover { filter: brightness(1.12); }
+.btn:disabled { opacity: .55; cursor: default; }
+.link { padding: 0; border: 0; background: none; color: var(--blue); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.link.bad { color: var(--red); }
+.actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+
+label { display: block; font-weight: 600; }
+label > small { display: block; font-size: 14px; font-weight: 400; color: var(--soft); }
+input, select, textarea { display: block; width: 100%; margin-top: 5px; padding: 8px 10px; font-weight: 400; background: var(--sheet); border: 1px solid var(--soft); border-radius: 4px; }
+select { appearance: none; -webkit-appearance: none; padding-right: 34px; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(-45deg, transparent 50%, currentColor 50%); background-position: right 17px center, right 12px center; background-size: 5px 5px; background-repeat: no-repeat; }
+textarea { min-height: 168px; font-size: 17px; line-height: 1.55; resize: vertical; }
+.fields { display: grid; gap: 18px; max-width: 560px; }
+.fields.wide { max-width: none; }
+.inline { display: inline-block; width: auto; margin: 0 4px; }
+
+/* The projects */
+.projects a { display: grid; grid-template-columns: minmax(130px, 1fr) 2fr; gap: 4px 20px; padding: 16px 22px; color: inherit; text-decoration: none; border-top: 1px solid var(--rule); }
+.projects li:first-child a { border-top: 0; }
+.projects a:hover { background: var(--sunk); }
+.projects b { font: 700 20px/1.25 var(--sign); overflow-wrap: anywhere; }
+.projects span { color: var(--soft); }
+.projects .bad { color: var(--red); }
+
+/* The instructions, each with the sign of what maint took from it */
+.said { padding: 6px 22px 20px; }
+.said li { padding: 13px 0; }
+.said li + li { border-top: 1px solid var(--rule); }
+.words { font-size: 18px; line-height: 1.45; max-width: 62ch; white-space: pre-line; overflow-wrap: anywhere; }
+.words.title { font: 700 17px/1.3 var(--sign); }
+.took { display: grid; grid-template-columns: 24px 1fr; gap: 10px; align-items: start; margin-top: 8px; color: var(--soft); max-width: 70ch; }
+.sign { width: 24px; height: 24px; display: block; }
+.from { padding: 0 22px; font-weight: 600; }
+.reading .sign { animation: turn 2.4s linear infinite; }
+@keyframes turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .reading .sign { animation: none; } }
+
+/* Something to decide */
+.decide { display: grid; grid-template-columns: 44px 1fr; gap: 18px; padding: 20px 22px 22px; margin-bottom: 22px; border-radius: 4px; background: var(--yellow); color: var(--on-yellow); }
+.decide .sign { width: 44px; height: 44px; }
+.decide h2 { font-size: 22px; max-width: 34em; }
+.decide h2 + p, .decide p + p { margin-top: 8px; max-width: 68ch; }
+.decide p, .rows .decide p { color: inherit; white-space: pre-line; overflow-wrap: anywhere; }
+.decide blockquote { margin: 12px 0; padding-left: 14px; border-left: 4px solid var(--on-yellow); font-size: 18px; }
+.choices { display: grid; grid-template-columns: max-content 1fr; gap: 16px; align-items: center; margin-top: 18px; }
+.decide .choices p { margin: 0; }
+.decide .btn { border-color: var(--on-yellow); color: var(--on-yellow); }
+.decide .btn:hover { background: #0001; }
+.decide .btn.main { background: var(--on-yellow); color: var(--yellow); }
+.decide select { background-color: var(--yellow); border-color: var(--on-yellow); color: var(--on-yellow); }
+.decide a { color: inherit; }
+.decide :focus-visible { outline-color: var(--on-yellow); }
+
+.preview { padding: 18px 22px 20px; margin-bottom: 22px; border-radius: 4px; background: #005387; color: #fff; }
+.preview p { max-width: 66ch; margin-top: 4px; }
+.preview .btn.main { background: #fff; border-color: #fff; color: #005387; }
+.preview :focus-visible { outline-color: #fff; }
+
+.rows > li { border-top: 1px solid var(--rule); padding: 12px 22px; }
+.rows > li:first-child { border-top: 0; }
+.rows b { font-weight: 600; overflow-wrap: anywhere; }
+.rows p { color: var(--soft); max-width: 72ch; overflow-wrap: anywhere; }
+.rows summary { cursor: pointer; display: flex; gap: 14px; align-items: baseline; }
+.rows summary::-webkit-details-marker { display: none; }
+.rows summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--soft); border-width: 0 2px 2px 0; transform: rotate(-45deg); align-self: center; }
+.rows details[open] summary::before { transform: translateY(-2px) rotate(45deg); }
+.rows summary b { flex: 1; }
+.rows summary span { color: var(--soft); white-space: nowrap; }
+.body { margin: 12px 0 6px; padding: 14px 16px; background: var(--sunk); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; max-height: 420px; overflow: auto; }
+
+.code { font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+
+.gate { max-width: 400px; margin: 12vh auto 0; }
+.gate .pad { padding-top: 24px; }
+.gate .brand { margin-bottom: 20px; font-size: 26px; }
+code { display: block; margin: 10px 0; padding: 10px 12px; background: var(--sunk); border-radius: 4px; font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: min(560px, calc(100vw - 32px)); padding: 11px 18px; border-radius: 4px; background: var(--ink); color: var(--ground); }
+
+@media (max-width: 620px) {
+  #bar { flex-wrap: wrap; gap: 12px 18px; }
+  #bar nav { order: 3; flex-basis: 100%; }
+  #bar > .link { margin-left: auto; }
+  .head { flex-wrap: wrap; }
+  .head > div { flex-basis: 100%; }
+  .projects a { grid-template-columns: 1fr; }
+  .decide, .choices { grid-template-columns: 1fr; }
+  .choices .btn { justify-self: start; }
+  .rows summary { flex-wrap: wrap; }
+  .rows summary b { flex-basis: calc(100% - 30px); }
+  .rows summary span { margin-left: 21px; }
+}
+"###
+
+const PAGE_JS: str = r###"
+'use strict'
+const $ = (id) => document.getElementById(id)
+let all = null, one = null, drawn = {}, editing = false, asked = new Set(), readFailure = ''
+
+// ---- Small pieces ----
+
+/** Builds an element. Strings become text nodes, so data can never turn into markup. */
+function h(tag, props, ...kids) {
+  const [name, ...classes] = tag.split('.')
+  const el = document.createElement(name || 'div')
+  if (classes.length) el.className = classes.join(' ')
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v)
+    else if (k === 'value') el.value = v
+    else el.setAttribute(k, v === true ? '' : v)
+  }
+  for (const kid of kids.flat(3)) if (kid !== null && kid !== undefined && kid !== false) el.append(kid)
+  return el
+}
+
+/** The signs. Their colours never mean anything else on this page. */
+function sign(kind) {
+  const ns = 'http://www.w3.org/2000/svg', el = document.createElementNS(ns, 'svg')
+  el.setAttribute('viewBox', '0 0 24 24'); el.setAttribute('class', 'sign'); el.setAttribute('aria-hidden', 'true')
+  const add = (name, props) => { const p = document.createElementNS(ns, name); for (const [k, v] of Object.entries(props)) p.setAttribute(k, v); el.append(p) }
+  if (kind === 'limit') { add('circle', { cx: 12, cy: 12, r: 9.4, fill: 'none', stroke: 'var(--red)', 'stroke-width': 3.2 }); add('path', { d: 'M5.4 5.4 18.6 18.6', stroke: 'var(--red)', 'stroke-width': 3.2 }) }
+  if (kind === 'wish') { add('circle', { cx: 12, cy: 12, r: 11, fill: 'var(--blue)' }); add('path', { d: 'M12 5.5v8', stroke: 'var(--on-blue)', 'stroke-width': 3, 'stroke-linecap': 'round' }); add('circle', { cx: 12, cy: 18, r: 1.8, fill: 'var(--on-blue)' }) }
+  if (kind === 'model') add('circle', { cx: 12, cy: 12, r: 9.6, fill: 'none', stroke: 'var(--soft)', 'stroke-width': 2.4, 'stroke-dasharray': '4.6 2.94' })
+  if (kind === 'warning') { add('path', { d: 'M12 2.4 22.6 21H1.4Z', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linejoin': 'round' }); add('path', { d: 'M12 9v5.4', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round' }); add('circle', { cx: 12, cy: 17.8, r: 1.3, fill: 'currentColor' }) }
+  return el
+}
+
+let toastTimer = 0
+function toast(text) {
+  $('toast').textContent = text
+  $('toast').hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { $('toast').hidden = true }, 5000)
+}
+
+async function api(method, path, body) {
+  let res
+  try { res = await fetch('/api/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) }) } catch { throw new Error("Can't reach maint. Is it still running?") }
+  const data = await res.json().catch(() => ({}))
+  // The session ran out, or was ended somewhere else.
+  if (res.status === 401 && all) { location.reload(); throw new Error('Sign in again.') }
+  if (!res.ok) { const e = new Error(data.error || 'Something went wrong.'); e.status = res.status; throw e }
+  return data
+}
+
+/** Has maint do something that takes a while, and waits for the result. */
+async function job(kind, project) {
+  const { id } = await api('POST', 'jobs', { kind, project: project || 0 })
+  for (let i = 0; i < 700; i++) {
+    const j = await api('GET', 'jobs/' + id)
+    if (j.state === 'done') return j.result ? JSON.parse(j.result) : null
+    if (j.state === 'failed') throw new Error(j.result)
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  throw new Error('That took too long. Try again.')
+}
+
+/** Runs a change and shows how things are afterwards. Says whether it worked. */
+async function act(work, said) {
+  try { await work(); if (said) toast(said) } catch (e) { toast(e.message); return false }
+  await refresh().catch((e) => toast(e.message))
+  return true
+}
+
+const count = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
+function span(seconds) {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 90) return 'a minute'
+  if (s < 5400) return count(Math.round(s / 60), 'minute')
+  if (s < 172800) return count(Math.round(s / 3600), 'hour')
+  return count(Math.round(s / 86400), 'day')
+}
+const now = () => Date.now() / 1000
+const ago = (t) => now() - t < 45 ? 'just now' : span(now() - t) + ' ago'
+const day = (t) => new Date(t * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })
+const clock = (hour) => new Date(2000, 0, 1, hour).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+const where = (p) => p.repo || p.folder
+
+function link(path, props, ...kids) {
+  return h('a', { href: path, ...props, onclick: (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return; e.preventDefault(); go(path) } }, ...kids)
+}
+
+/** How a project is doing, in a sentence or two. */
+function state(p) {
+  const out = []
+  if (p.busy) out.push('Looking at it now.')
+  else if (p.asked) out.push('Looking at it in a moment.')
+  else if (p.checked_at) out.push('Looked at ' + ago(p.checked_at) + '.')
+  if (!p.live) out.push(p.planned ? 'Preview: ' + count(p.planned, 'ticket') + ' to file.' : p.checked_at && !p.busy && !p.asked ? 'Preview: nothing to file.' : 'Preview.')
+  else if (p.filed) out.push(count(p.filed, 'ticket') + ' so far, the last one ' + ago(p.last_filed_at) + '.')
+  else if (p.checked_at) out.push('No tickets so far.')
+  return out.join(' ')
+}
+
+// ---- What the owner has to decide ----
+
+const isNews = (a) => a.state === 'held' || a.state === 'sent'
+
+function decide(a, alone) {
+  const about = alone ? h('p', null, link('/projects/' + a.project_id, null, 'Open ' + a.project)) : null
+  const send = (body, said) => act(() => api('POST', 'alerts/' + a.id, body), said)
+  if (!a.target) {
+    return h('section.decide', null, sign('warning'), h('div', null, h('h2', null, a.title), h('p', null, a.message), about,
+      h('div.choices', null, h('button.btn.main', { onclick: () => send({ answer: 'seen' }, 'maint stops repeating this.') }, "I've seen this"))))
+  }
+  const [what, why] = a.message.split('\n\n')
+  const days = h('select.inline', { 'aria-label': 'For how long' }, [[7, 'a week'], [30, 'a month'], [90, '3 months'], [365, 'a year']].map(([n, text]) => h('option', { value: n, selected: n === 30 }, text)))
+  return h('section.decide', null, sign('warning'), h('div', null,
+    h('h2', null, what), h('p', null, why), h('p', null, 'You wrote:'), h('blockquote', null, a.instruction), about,
+    h('div.choices', null, h('button.btn.main', { onclick: () => send({ answer: 'allow' }, 'Allowed. maint files the ticket now.') }, 'Allow ' + a.target + ' this once'),
+      h('p', null, (a.live ? 'Files an urgent ticket for it.' : 'Adds an urgent ticket for it to the preview.') + ' Your instruction still holds for every other version.'),
+      h('button.btn', { onclick: () => send({ answer: 'keep', days: +days.value }, 'Kept. No ticket is filed.') }, 'Keep my instruction'),
+      h('p', null, 'You accept the risk for', days, 'and are asked again after that, or when another critical vulnerability turns up.'))))
+}
+
+function answered(a) {
+  const said = a.state === 'allowed' ? a.answered_by + ' allowed ' + a.target + ' as an exception on ' + day(a.answered_at) + '.'
+    : a.state === 'kept' ? a.answered_by + ' kept the instruction on ' + day(a.answered_at) + ' and accepts the risk until ' + day(a.until) + '.'
+    : 'Acknowledged on the phone. It still needs an answer.'
+  const item = h('li', null, h('b', null, a.message.split('\n\n')[0]), h('p', null, said + ' ', h('button.link', { onclick: () => item.replaceWith(h('li', null, decide(a))) }, a.state === 'acknowledged' ? 'Answer' : 'Change the answer')))
+  return item
+}
+
+// ---- Pages ----
+
+/** Draws a part of the page again only when what it shows has changed, so nothing jumps. */
+function part(name, data, build) {
+  const key = JSON.stringify(data), old = drawn[name]
+  if (old && old.key === key) return old.el
+  const el = h('div', { id: 'part-' + name }, build())
+  drawn[name] = { key, el }
+  if (old && old.el.isConnected) old.el.replaceWith(el)
+  return el
+}
+
+function show(title, parts) {
+  document.title = title === 'maint' ? title : title + ' - maint'
+  const kids = parts.filter(Boolean)
+  const same = kids.length === $('main').childNodes.length && kids.every((k, i) => k === $('main').childNodes[i])
+  if (!same) $('main').replaceChildren(...kids)
+}
+
+function bar() {
+  const at = location.pathname
+  $('bar').hidden = false
+  $('bar').replaceChildren(link('/', { class: 'brand' }, h('img', { src: '/favicon.svg', alt: '' }), 'maint'),
+    h('nav', null, link('/', { 'aria-current': at !== '/projects/settings' && 'page' }, 'Projects'), link('/projects/settings', { 'aria-current': at === '/projects/settings' && 'page' }, 'Settings')),
+    h('button.link', { onclick: signOut }, 'Sign out'))
+}
+
+function home() {
+  const news = all.alerts.filter(isNews)
+  const minute = Math.floor(now() / 60)
+  show('maint', [
+    part('news', news, () => news.map((a) => decide(a, true))),
+    part('list', [all.projects, minute], () => [
+      h('div.head', null, h('div', null, h('h1', null, 'Projects')), link('/projects/new', { class: 'btn main', style: 'text-decoration:none' }, 'Add a project')),
+      all.projects.length ? h('ul.sheet.projects', null, all.projects.map((p) => h('li', null, link('/projects/' + p.id, null, h('b', null, p.name), h('span', { class: p.failure ? 'bad' : null }, p.failure ? "Couldn't look at it: " + p.failure : state(p))))))
+        : h('div.sheet', null, h('div.pad', null, h('p.quiet', null, 'Add a project from GitHub, and tell maint in your own words how you want it kept up to date. maint shows what it would do before it files anything.'))),
+    ]),
+  ])
+}
+
+const EXAMPLE = "Don't upgrade past version 1.2.3 of libfoo.\n\nAlways be on the newest Blood once it has been out for 24 hours. Don't wait if the version we're on has a critical vulnerability."
+const writeBox = (value) => h('textarea', { placeholder: EXAMPLE, spellcheck: 'true', maxlength: 20000, value: value || '' })
+
+/** A choice of teams, once the tracker has named them. Until then, and without it, a text field. */
+function teamField(value) {
+  const box = h('div'), note = h('small', null, 'Asking ' + all.tracker + ' for its teams.')
+  let field = h('input', { required: true, value: value || '', autocomplete: 'off' })
+  const draw = () => box.replaceChildren(h('label', null, 'Team in ' + all.tracker, note, field))
+  draw()
+  job('teams').then((teams) => {
+    const typed = field.value.toUpperCase()
+    note.textContent = 'Its tickets go there.'
+    field = h('select', { required: true }, h('option', { value: '' }, 'Choose a team'), teams.map((t) => h('option', { value: t.key, selected: t.key.toUpperCase() === typed }, t.name + ' (' + t.key + ')')))
+    draw()
+  }).catch((e) => { note.textContent = "The teams couldn't be listed, so type the team's key. " + e.message })
+  return [box, () => field.value]
+}
+
+function addPage() {
+  show('Add a project', [part('add', 0, () => {
+    const repo = h('input', { required: true, placeholder: 'owner/name', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' })
+    const name = h('input', { required: true, maxlength: 60, autocomplete: 'off' })
+    const [team, teamValue] = teamField('')
+    const words = writeBox('')
+    let own = false
+    name.addEventListener('input', () => { own = !!name.value })
+    repo.addEventListener('input', () => { if (!own) name.value = repo.value.trim().replace(/\/+$/, '').replace(/\.git$/, '').split('/').slice(1).pop() || '' })
+    const button = h('button.btn.main', null, 'Add and preview')
+    return [h('div.head', null, h('div', null, h('h1', null, 'Add a project'))),
+      h('form.sheet', { onsubmit: async (e) => {
+        e.preventDefault()
+        button.disabled = true
+        try { const { id } = await api('POST', 'projects', { repo: repo.value, name: name.value, team: teamValue(), instructions: words.value }); await go('/projects/' + id) } catch (e) { toast(e.message); button.disabled = false }
+      } }, h('div.pad.fields.wide', null,
+        h('div.fields', null, h('label', null, 'Repository on GitHub', repo), h('label', null, 'Name', name), team),
+        h('label', null, 'Instructions', h('small', null, 'In your own words. maint follows them, and never files a ticket that goes against one. Without any, everything that is out of date gets a ticket.'), words),
+        h('div', null, button, h('p.quiet', { style: 'margin-top:10px' }, 'Nothing is filed yet. First you see what maint would do.'))))]
+  })])
+}
+
+/** Splits instructions into the pieces that people see: titles, list items and paragraphs. */
+function pieces(text) {
+  const out = []
+  let open = false
+  for (const raw of text.split('\n')) {
+    const line = raw.trim(), item = /^([-*+]|\d+[.)])\s+/.test(line)
+    if (!line) { open = false; continue }
+    if (/^#+\s/.test(line)) { out.push({ title: true, text: line.replace(/^#+\s*/, '') }); open = false; continue }
+    if (open && !item) { out[out.length - 1].text += '\n' + line; continue }
+    out.push({ text: item ? line.replace(/^([-*+]|\d+[.)])\s+/, '') : line })
+    open = true
+  }
+  return out
+}
+
+const flat = (t) => t.replace(/^\s*([-*+]|\d+[.)])\s+/gm, '').replace(/\s+/g, ' ').trim()
+const time = (n) => n % 24 === 0 && n > 24 ? count(n / 24, 'day') : count(n, 'hour')
+
+/** What a rule means, in words that show whether it was understood. */
+function meaning(r) {
+  const out = []
+  if (r.never) out.push(r.subject + ' is left alone.')
+  if (r.max_version) out.push(r.subject + ' never goes above ' + r.max_version + '.')
+  if (r.min_age_hours) out.push('A new version of ' + r.subject + ' has to be out for ' + time(r.min_age_hours) + ' first.')
+  if (r.unless_critical) out.push("This doesn't hold while the version in use has a critical vulnerability.")
+  return out.join(' ')
+}
+
+/** The instructions as they were written, each with what maint took from it. */
+function said(text, reading) {
+  return h('ul.said', null, pieces(text).map((p) => {
+    if (p.title) return h('li', null, h('p.words.title', null, p.text))
+    const took = []
+    if (reading) {
+      let rest = flat(p.text)
+      const mine = (sentence) => {
+        const s = flat(sentence), t = flat(p.text)
+        if (!s || !(t.includes(s) || s.includes(t))) return false
+        rest = s.includes(t) ? '' : rest.replace(s, '')
+        return true
+      }
+      for (const r of reading.rules) if (mine(r.sentence)) took.push(['limit', meaning(r)])
+      for (const w of reading.wishes) if (mine(w.sentence)) took.push(['wish', 'maint looks after this: ' + w.name + '.'])
+      if (/[\p{L}\p{N}]{2}/u.test(rest)) took.push(['model', took.length ? 'The rest of this is for the model to judge. It counts just as much.' : 'The model judges every ticket by this. There is no exact limit in it that code could check.'])
+    }
+    return h('li', null, h('p.words', null, p.text), took.map(([kind, text]) => h('div.took', null, sign(kind), h('p', null, text))))
+  }))
+}
+
+function edit() { editing = true; delete drawn.words; render(); const box = document.querySelector('#part-words textarea'); if (box) box.focus() }
+
+function words() {
+  const p = one.project, own = one.instructions.trim(), file = one.file_text.trim()
+  if (editing || (!own && !file)) {
+    return part('words', ['edit', p.id], () => {
+      const box = writeBox(one.instructions)
+      const save = h('button.btn.main', { onclick: async () => {
+        save.disabled = true
+        const ok = await act(() => api('PATCH', 'projects/' + p.id, { instructions: box.value }).then(() => { editing = false; delete drawn.words }), 'Saved. maint looks at ' + p.name + ' again with these.')
+        if (!ok) save.disabled = false
+      } }, 'Save instructions')
+      return h('section.sheet', null, h('header', null, h('h2', null, 'Instructions')), h('div.pad.fields.wide', null,
+        h('label', null, h('small', null, 'In your own words. maint follows them, and never files a ticket that goes against one. Without any, everything that is out of date gets a ticket.'), box),
+        h('div.actions', { style: 'margin-top:0' }, save, editing ? h('button.btn', { onclick: () => { editing = false; delete drawn.words; render() } }, 'Cancel') : null)))
+    })
+  }
+  return part('words', [one.instructions, one.file_text, one.reading, readFailure], () => h('section.sheet', null,
+    h('header', null, h('h2', null, 'Instructions'), h('button.btn', { onclick: edit }, own ? 'Edit' : 'Add your own')),
+    one.reading ? null : h('div.pad' + (readFailure ? '' : '.reading'), { style: 'padding-bottom:0' }, h('div.took', null, sign('model'),
+      readFailure ? h('p.bad', null, "The model couldn't read these: " + readFailure + ' ', h('button.link', { onclick: () => { asked.clear(); readFailure = ''; render() } }, 'Try again')) : h('p', null, 'The model is reading these. Then you see how maint understands them.'))),
+    own ? said(one.instructions, one.reading) : null,
+    file ? [h('p.from', null, own ? 'Also, from MAINT.md in the repository' : 'From MAINT.md in the repository'), said(one.file_text, one.reading)] : null))
+}
+
+/** Has the model read instructions that it hasn't read yet, once per text. */
+function readThem() {
+  const key = one.project.id + '|' + one.instructions + '|' + one.file_text, id = one.project.id
+  if (one.reading || asked.has(key)) return
+  asked.add(key)
+  readFailure = ''
+  job('read', id).then(() => refresh()).catch((e) => { readFailure = e.message; render() })
+}
+
+/** Shows the bold and code parts of a ticket's text as such, and everything else as it is. */
+const marked = (text) => text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).map((s, i) => i % 2 === 0 ? s : s[0] === '*' ? h('b', null, s.slice(2, -2)) : h('span.code', null, s.slice(1, -1)))
+
+function ticketRow(t) {
+  const priority = { 1: 'urgent', 2: 'high', 3: 'medium', 4: 'low' }[t.priority] || ''
+  return h('li', null, h('details', null, h('summary', null, h('b', null, t.title), h('span', null, t.identifier ? [h('a', { href: /^https?:\/\//.test(t.url) ? t.url : null, target: '_blank', rel: 'noopener' }, t.identifier), ', ' + ago(t.made_at)] : priority)), h('div.body', null, marked(t.body))))
+}
+
+function rows(title, list, empty) {
+  return h('section.sheet', null, h('header', null, h('h2', null, title)), list.length ? h('ul.rows', { style: 'padding:8px 0' }, list) : h('div.pad', null, h('p.quiet', null, empty)))
+}
+
+function projectPage() {
+  const p = one.project, minute = Math.floor(now() / 60)
+  const alerts = all.alerts.filter((a) => a.project_id === p.id)
+  const news = alerts.filter(isNews), past = alerts.filter((a) => !isNews(a) && a.target)
+  const planned = one.tickets.filter((t) => !t.identifier), filed = one.tickets.filter((t) => t.identifier)
+  const waits = one.decisions.filter((d) => d.action === 'Action.Wait'), skips = one.decisions.filter((d) => d.action === 'Action.Skip')
+  const line = (d, more) => h('li', null, h('b', null, d.name || d.subject.split('|')[0]), more ? ' ' + more : '', h('p', null, d.reason, d.instruction ? ' You wrote: “' + d.instruction + '”' : ''))
+  const unseen = !p.checked_at && !p.failure
+  readThem()
+  show(p.name, [
+    part('top', [p, minute], () => h('div.head', null, h('div', null, h('h1', null, p.name),
+      h('p.about', null, p.repo ? h('a', { href: 'https://github.com/' + p.repo, target: '_blank', rel: 'noopener' }, p.repo) : p.folder, '. ', state(p), p.live && !p.busy && !p.asked && p.next_at ? ' Next look in ' + span(p.next_at - now()) + '.' : ''),
+      p.failure ? h('p.about.bad', null, "maint couldn't look at it: " + p.failure) : null),
+      h('button.btn', { disabled: p.busy || p.asked, onclick: () => act(() => api('POST', 'projects/' + p.id + '/look')) }, 'Look now'))),
+    part('news', news, () => news.map((a) => decide(a))),
+    p.live ? null : part('preview', [p.name, p.busy || p.asked || unseen, planned.length], () => h('section.preview', null, h('h2', null, 'maint files nothing for ' + p.name + ' yet'),
+      p.busy || p.asked || unseen ? h('p', null, 'It is finding out what it would do. That takes a few minutes.')
+        : [h('p', null, (planned.length ? 'Below is what it would file. ' : 'There is nothing to file at the moment. ') + 'If something is wrong, change the instructions. Once you start it, maint looks every 6 hours.'),
+          h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'projects/' + p.id, { live: true }), 'Started. maint files these now.') }, planned.length ? 'Start and file ' + count(planned.length, 'ticket') : 'Start'))])),
+    words(),
+    planned.length ? part('planned', [planned, p.live, minute], () => rows(p.live ? 'About to be filed' : 'What it would file', planned.map(ticketRow))) : null,
+    past.length ? part('past', [past, minute], () => rows('Critical fixes that an instruction forbids', past.map(answered))) : null,
+    p.live || filed.length ? part('filed', [filed, minute], () => rows('Filed', filed.map(ticketRow), 'No tickets so far.')) : null,
+    waits.length ? part('waits', [waits, minute], () => rows('Waiting', waits.map((d) => line(d, d.due_at > now() ? 'for another ' + span(d.due_at - now()) : 'until the next look')))) : null,
+    skips.length ? part('skips', skips, () => rows('Nothing to do', skips.map((d) => line(d)))) : null,
+    part('setup', [p.id, p.repo, p.team, p.live], () => {
+      const repo = h('input', { value: where(p), autocomplete: 'off', spellcheck: 'false' })
+      const [team, teamValue] = teamField(p.team)
+      return h('section.sheet', null, h('header', null, h('h2', null, 'Setup')), h('div.pad', null,
+        h('div.fields', null, h('label', null, p.repo ? 'Repository on GitHub' : 'Folder on the computer that runs maint, or a repository on GitHub', repo), team),
+        h('div.actions', null, h('button.btn', { onclick: () => act(() => api('PATCH', 'projects/' + p.id, { repo: repo.value.trim() === where(p) ? null : repo.value, team: teamValue() }), 'Saved.') }, 'Save setup'),
+          p.live ? h('button.link', { onclick: () => act(() => api('PATCH', 'projects/' + p.id, { live: false }), 'Stopped. maint files nothing for ' + p.name + '.') }, 'Stop filing tickets') : null,
+          h('button.link.bad', { onclick: () => { if (confirm('Stop watching ' + p.name + '? maint forgets its instructions and what it decided. The tickets stay in ' + all.tracker + '.')) act(() => api('DELETE', 'projects/' + p.id).then(() => { one = null; history.pushState(null, '', '/') }), 'Removed ' + p.name + '.') } }, 'Remove this project'))))
+    }),
+  ])
+}
+
+function alertPage(id) {
+  const a = all.alerts.find((x) => x.id === id)
+  show('A decision', [part('alert', [id, a], () => !a ? h('div.sheet', null, h('div.pad', null, h('p.quiet', null, 'That is over already.')))
+    : isNews(a) || (a.state === 'acknowledged' && a.target) ? h('div', { style: 'margin-top:14px' }, decide(a, true))
+    : rows('Answered', [a.target ? answered(a) : h('li', null, h('b', null, a.title), h('p', null, a.message))]))])
+}
+
+function settingsPage() {
+  show('Settings', [part('settings', [all.model, all.night_from, all.night_to], () => {
+    const model = h('select', null, h('option', { value: all.model }, all.model)), note = h('small', null, 'Asking the model server what it has.')
+    job('models').then((names) => {
+      note.textContent = 'It reads your instructions and judges what needs doing.'
+      model.replaceChildren(...[...new Set([all.model, ...names])].map((n) => h('option', { value: n, selected: n === all.model }, n)))
+    }).catch((e) => { note.textContent = "The model server couldn't be asked. " + e.message })
+    const hours = (at) => Array.from({ length: 24 }, (_, i) => h('option', { value: i, selected: i === at }, clock(i)))
+    const from = h('select.inline', { 'aria-label': 'From' }, hours(all.night_from)), to = h('select.inline', { 'aria-label': 'Until' }, hours(all.night_to))
+    const none = h('p.quiet', { style: 'margin-top:10px' }), tell = () => { none.textContent = from.value === to.value ? 'Alerts come at any hour.' : 'An alert that comes up in these hours waits until ' + clock(+to.value) + '. If the problem is over by then, it is dropped.' }
+    from.addEventListener('change', tell); to.addEventListener('change', tell); tell()
+    const test = h('button.btn', { onclick: async () => { test.disabled = true; try { await job('alert'); toast('Sent. It should be on your phone now.') } catch (e) { toast(e.message) } test.disabled = false } }, 'Send a test alert')
+    return [h('div.head', null, h('div', null, h('h1', null, 'Settings'))),
+      h('section.sheet', null, h('header', null, h('h2', null, 'Alerts on your phone')), h('div.pad', null,
+        h('p.quiet', { style: 'margin-bottom:12px' }, 'maint only interrupts you when one of your instructions blocks a critical fix, or when it can’t do its job.'),
+        h('p', null, 'Quiet from', from, 'until', to), none,
+        h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'settings', { night_from: +from.value, night_to: +to.value }), 'Saved.') }, 'Save quiet hours'), test))),
+      h('section.sheet', null, h('header', null, h('h2', null, 'Model')), h('div.pad', null,
+        h('div.fields', null, h('label', null, 'Which one maint uses', note, model)),
+        h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'settings', { model: model.value }), 'Saved.') }, 'Use this model')))),
+      h('section.sheet', null, h('header', null, h('h2', null, 'Keys')), h('div.pad', null, h('p.quiet', null, 'Keys are never shown or kept here. Set them on the computer that runs maint:'), h('code', null, '~/.maint/maint-mini secret set NAME')))]
+  })])
+}
+
+function render() {
+  bar()
+  const path = location.pathname, id = +path.split('/')[2]
+  if (path === '/projects/new') return addPage()
+  if (path === '/projects/settings') return settingsPage()
+  if (path.startsWith('/projects/')) return one ? projectPage() : show('maint', [part('gone', path, () => h('div.sheet', null, h('div.pad', null, h('p.quiet', null, "That project isn't watched any more. "), link('/', null, 'See all projects'))))])
+  if (path.startsWith('/alerts/')) return alertPage(id)
+  home()
+}
+
+let turn = 0
+async function refresh() {
+  const mine = ++turn, path = location.pathname, id = +path.split('/')[2]
+  const [a, o] = await Promise.all([api('GET', 'overview'), path.startsWith('/projects/') && id ? api('GET', 'projects/' + id).catch((e) => { if (e.status === 404) return null; throw e }) : null])
+  // Another page was opened, or a newer answer came first.
+  if (mine !== turn) return
+  all = a; one = o
+  render()
+}
+
+async function go(path) {
+  history.pushState(null, '', path)
+  await arrive()
+}
+async function arrive() {
+  drawn = {}; editing = false; one = null; readFailure = ''
+  await refresh().catch((e) => toast(e.message))
+  scrollTo(0, 0)
+  $('main').focus({ preventScroll: true })
+}
+addEventListener('popstate', arrive)
+
+// ---- Signing in ----
+
+function gate(logins) {
+  const brand = h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'maint')
+  if (!logins) {
+    $('main').replaceChildren(h('div.sheet.gate', null, h('div.pad', null, brand, h('p', null, 'Nobody has a login yet. Make the first one on the computer that runs maint, then reload this page:'), h('code', null, '~/.maint/maint-mini user add "Your name"'))))
+    return
+  }
+  const name = h('input', { name: 'username', autocomplete: 'username', required: true })
+  const password = h('input', { name: 'password', type: 'password', autocomplete: 'current-password', required: true })
+  const wrong = h('p.bad', { role: 'alert' }), button = h('button.btn.main', null, 'Sign in')
+  $('main').replaceChildren(h('form.sheet.gate', { onsubmit: async (e) => {
+    e.preventDefault()
+    button.disabled = true
+    try { await api('POST', 'session', { name: name.value, password: password.value }); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+  } }, h('div.pad.fields', null, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, h('div', null, button))))
+  name.focus()
+}
+async function signOut() { try { await api('DELETE', 'session') } catch (e) { toast(e.message); return } location.reload() }
+
+setInterval(() => { if (!document.hidden && all) refresh().catch(() => {}) }, 3000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden && all) refresh().catch(() => {}) })
+async function start() {
+  const session = await api('GET', 'session')
+  if (!session.me) { gate(session.logins); return }
+  await refresh()
+}
+start().catch((e) => toast(e.message))
+"###
