@@ -40,6 +40,16 @@ priv const INDIRECT_PROMPT: str = """
     This package is only there because another one needs it, so it should move no further than it has to: name the lowest allowed version that fixes its vulnerabilities, not the newest. Without a known vulnerability it needs nothing, even if nobody maintains it any more, unless the owner asks for it.
     """
 
+/// For a package that the project names itself and that nobody maintains any more.
+priv const ABANDONED_PROMPT: str = """
+    Nobody maintains this package any more. Being behind is no reason to move it, because its last release may do no more than say that the package has ended, and not even compile. Without a known vulnerability it needs nothing, unless the owner asks for it. With one, name the lowest allowed version that fixes it, and say in the ticket to check first that this version still works.
+    """
+
+/// What the model is told besides, about a package that should move no further than it has to.
+priv fn special_prompt(s: Subject) -> str {
+    if s.indirect { "\n$INDIRECT_PROMPT" } else if s.abandoned { "\n$ABANDONED_PROMPT" } else { "" }
+}
+
 /// With `look` unset the model can only decide.
 priv fn decide_tools(look: bool) -> str {
     let own: Vec<str> = [
@@ -89,7 +99,7 @@ pub fn describe(s: Subject, rules: [Rule]) -> str {
     }
     if !s.notices.is_empty() { out.push("\nNotices, which aren't vulnerabilities:") }
     for n in s.notices { out.push("\n- ${squeeze(n)}") }
-    if s.indirect && !s.vulnerabilities.is_empty() && lowest_fix(s, rules) is .Some(v) { out.push("\nLowest allowed version that fixes all of them: $v") }
+    if (s.indirect || s.abandoned) && !s.vulnerabilities.is_empty() && lowest_fix(s, rules) is .Some(v) { out.push("\nLowest allowed version that fixes all of them: $v") }
     out.push("\n")
     out
 }
@@ -188,7 +198,7 @@ pub fn decide_allowed(s: Subject, d: Decision) -> Decision {
 pub fn decide(at: Checkout, text: str, read: Instructions, s: Subject) -> Decision needs { Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
     if decide_by_rule(s, read.rules) is .Some(d) { return d }
     let rest = unenforced(text, read)
-    let messages: Vec<str> = [said("system", "$DECIDE_PROMPT${if s.indirect { "\n$INDIRECT_PROMPT" } else { "" }}\nThe owner's instructions:\n\n${if text.trim().is_empty() { "(There are none.)" } else { text.clone() }}"), said("user", describe(s, read.rules))]
+    let messages: Vec<str> = [said("system", "$DECIDE_PROMPT${special_prompt(s)}\nThe owner's instructions:\n\n${if text.trim().is_empty() { "(There are none.)" } else { text.clone() }}"), said("user", describe(s, read.rules))]
     let looks: u64 = 0
     let refused = ""
     for _ in 0..16 {
@@ -211,6 +221,8 @@ pub fn decide(at: Checkout, text: str, read: Instructions, s: Subject) -> Decisi
             let a = std.json.decode<DecideArgs>(c.arguments) catch {
                 std.json.Bad { .. } => { messages.push(returned(c, "That isn't valid. Follow the schema.")); continue }
             }
+            // Without instructions there is nothing to quote, whatever the model says.
+            if text.trim().is_empty() { a.instruction = "" }
             let d = Decision { action: .Skip, subject: s.name.clone(), title: a.title.clone(), target: a.target_version.trim(), details: a.details.clone(), reason: a.reason.clone(), instruction: a.instruction.clone() }
             match c.name {
                 "skip" => return d,
@@ -260,9 +272,10 @@ priv fn problem_with(d: Decision, s: Subject, rules: [Rule], rest: [str]) -> Opt
         if other_version(d.title, d.target, s) is .Some(v) { return .Some("The title says $v, but target_version says ${d.target}. They have to be the same.") }
         if broken_rule(rules, s, d.target) is .Some(b) { return .Some("${b.why}. The owner says: ${b.sentence}") }
     }
-    if s.indirect && d.instruction.trim().is_empty() {
-        if s.vulnerabilities.is_empty() { return .Some("It has no known vulnerability and is only there because another package needs it. Call skip, or quote the owner's sentence that asks for this.") }
-        if lowest_fix(s, rules) is .Some(v) && compare_versions(d.target, v) > 0 { return .Some("$v already fixes everything, and an indirect package shouldn't move further. Name that version, or the owner's sentence that asks for another.") }
+    if (s.indirect || s.abandoned) && d.instruction.trim().is_empty() {
+        let (why, what) = if s.indirect { ("is only there because another package needs it", "an indirect package") } else { ("nobody maintains it any more", "an abandoned package") }
+        if s.vulnerabilities.is_empty() { return .Some("It has no known vulnerability and $why. Call skip, or quote the owner's sentence that asks for this.") }
+        if lowest_fix(s, rules) is .Some(v) && compare_versions(d.target, v) > 0 { return .Some("$v already fixes everything, and $what shouldn't move further. Name that version, or the owner's sentence that asks for another.") }
     }
     if rest.is_empty() { return .None }
     second_look(d, rest)?

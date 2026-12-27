@@ -49,6 +49,7 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
             if p.package.purl.contains("source=LOCAL") { continue }
             let found: Vec<Vulnerability> = []
             let notices: Vec<str> = []
+            let abandoned = false
             for g in p.groups {
                 let id = if g.ids.is_empty() { "" } else { g.ids[0].clone() }
                 for a in g.aliases { if a.starts_with("CVE-") { id = a.clone(); break } }
@@ -72,7 +73,11 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
                         } }
                     }
                 }
-                if !kind.is_empty() && !vulnerable { notices.push("$id, $kind: ${squeeze(summary)}"); continue }
+                if !kind.is_empty() && !vulnerable {
+                    notices.push("$id, $kind: ${squeeze(summary)}")
+                    if kind == "unmaintained" && fixed.is_empty() { abandoned = true }
+                    continue
+                }
                 fixed.sort_by({ (a: str, b: str) -> Ordering => compare_versions(a, b).cmp(0) })
                 found.push(Vulnerability { id, severity: severity_name(std.num.parse_f64(g.max_severity) ?? 0.0), summary, fixed_in: fixed })
             }
@@ -83,6 +88,7 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
                 installed: p.package.version.clone(),
                 vulnerabilities: found,
                 notices,
+                abandoned,
             })
         }
     }

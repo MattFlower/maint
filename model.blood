@@ -64,6 +64,8 @@ pub struct Subject {
     pub notices: Vec<str> = []
     /// It is only there because another package needs it.
     pub indirect: bool = false
+    /// Nobody maintains it any more, and no later version changes that.
+    pub abandoned: bool = false
     /// The file holds other versions of it too, so the version is needed to tell them apart.
     pub repeated: bool = false
 }

@@ -135,7 +135,7 @@ Where step 1 stands:
 - **Not built:** a tool to read web pages, which needs a decision about what may leave the project.
 - **Indirect packages:** the vulnerable ones of a lockfile share one ticket, which names the lowest safe version of each. It is updated while it is open, and filed again for what is left if it was closed half done.
 - **Which packages the project names itself:** in a workspace, the manifests further down count too. Of several versions in `Cargo.lock`, it is the one that the project's own crates use; elsewhere the newest. The project's own packages are left out, because a registry may have a stranger's by the same name.
-- **Notices aren't vulnerabilities.** RustSec also lists packages that are only unmaintained: 11 of the 14 entries for `tempest-rs`. The model sees those as notices, and code refuses a ticket for an indirect package that has nothing else, unless it quotes an instruction. A ticket always has to name a version, so replacing a package by another one can't be asked for yet.
+- **Notices aren't vulnerabilities.** RustSec also lists packages that are only unmaintained: 11 of the 14 entries for `tempest-rs`. The model sees those as notices, and code refuses a ticket for an indirect package that has nothing else, unless it quotes an instruction. The same goes for a package that the project names itself once it is abandoned, which means unmaintained with no later version that changes that: `bincode` 3.0.0 only announces the end and doesn't compile, and maint wanted to upgrade to it. A ticket always has to name a version, so replacing a package by another one can't be asked for yet.
 
 Where step 2 stands:
 

@@ -20,7 +20,7 @@ priv fn holes_of(s: Subject) -> str {
 priv fn facts_of(s: Subject, text: str, rules: [Rule]) -> str {
     let newest = ""
     for r in s.releases { if !r.prerelease { newest = r.version.clone() } }
-    fingerprint("${fingerprint(text)}|${s.installed}|$newest|${best_allowed(s, rules) ?? ""}|${holes_of(s)}|${std.text.join(s.notices, " ")}")
+    fingerprint("${fingerprint(text)}|${s.installed}|$newest|${best_allowed(s, rules) ?? ""}|${holes_of(s)}|${std.text.join(s.notices, " ")}${if s.abandoned { "|abandoned" } else { "" }}")
 }
 
 priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {

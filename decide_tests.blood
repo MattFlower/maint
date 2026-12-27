@@ -180,6 +180,22 @@ test "an indirect package without a vulnerability needs nothing, unless the owne
     }
 }
 
+test "an abandoned package stays where it is, unless it has a hole or the owner asks" {
+    provide { std.sys.Host } {
+        let s = Subject { abandoned: true, notices: ["RUSTSEC-1, unmaintained: foo is unmaintained"], ..foo("1.2.0") }
+        let nothing = says("skip", "{\"reason\":\"Nothing to do.\"}")
+        provide { Web.Offline, Model.Script([ticket("1.4.0"), nothing.clone()], FINE) } { assert decide(nowhere(), "", Instructions {}, s)?.action == .Skip }
+        // Without instructions there are no words of the owner to follow.
+        let claimed = says("file_ticket", "{\"title\":\"Up\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Behind.\",\"instruction\":\"Being behind is reason enough.\"}")
+        provide { Web.Offline, Model.Script([claimed, nothing], FINE) } { assert decide(nowhere(), "", Instructions {}, s)?.action == .Skip }
+        let quoted = says("file_ticket", "{\"title\":\"Up\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Asked for.\",\"instruction\":\"Always take the newest.\"}")
+        provide { Web.Offline, Model.Script([quoted], FINE) } { assert decide(nowhere(), "Always take the newest.", Instructions {}, s)?.target == "1.4.0" }
+        let hole = Subject { vulnerabilities: [critical("1.2.3")], ..s.clone() }
+        assert describe(hole, []).contains("Lowest allowed version that fixes all of them: 1.2.3")
+        provide { Web.Offline, Model.Script([ticket("1.4.0"), ticket("1.2.3")], FINE) } { assert decide(nowhere(), "", Instructions {}, hole)?.target == "1.2.3" }
+    }
+}
+
 test "the title and the version have to agree" {
     provide { std.sys.Host } {
         let slip = says("file_ticket", "{\"title\":\"Upgrade foo from 1.2.0 to 1.2.3.\",\"target_version\":\"1.4.0\",\"details\":\"Up.\",\"reason\":\"Behind.\"}")

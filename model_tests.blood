@@ -46,6 +46,9 @@ priv fn hole(id: str, severity: str, summary: str, fixed_in: str) -> Vec<Vulnera
 /// An indirect package that has no vulnerability, but nobody maintains it either.
 priv fn unmaintained() -> Subject { Subject { indirect: true, notices: ["RUSTSEC-2026-0543, unmaintained: libfoo is unmaintained"], ..foo("1.2.0") } }
 
+/// The same for one that the project names itself.
+priv fn abandoned() -> Subject { Subject { indirect: false, abandoned: true, ..unmaintained() } }
+
 priv fn cases() -> Vec<Case> {
     [
         Case { name: "upgrades up to the limit", text: OWNER, subject: .Some(foo("1.2.0")), action: .Ticket, target: "1.2.3" },
@@ -64,6 +67,9 @@ priv fn cases() -> Vec<Case> {
         Case { name: "an unmaintained indirect package needs nothing", subject: .Some(unmaintained()) },
         Case { name: "prose: unmaintained isn't vulnerable", text: BOTHER, subject: .Some(unmaintained()) },
         Case { name: "prose: unmaintained, and the owner minds", text: "Move off versions that nobody maintains any more, also of packages that we only have because others need them.", subject: .Some(unmaintained()), action: .Ticket },
+        Case { name: "an abandoned package stays where it is", subject: .Some(abandoned()) },
+        Case { name: "an abandoned package with a hole", subject: .Some(Subject { vulnerabilities: hole("CVE-5", "high", "Reads past the end of a buffer.", "1.2.3"), ..abandoned() }), action: .Ticket, target: "1.2.3" },
+        Case { name: "prose: abandoned, and the owner wants the newest", text: "Keep libfoo on its newest version, even though nobody maintains it any more.", subject: .Some(abandoned()), action: .Ticket, target: "1.4.0" },
         Case { name: "prose: being behind is fine", text: BOTHER, subject: .Some(foo("1.2.0")) },
         Case { name: "reads what not to bother with", text: BOTHER },
         Case { name: "reads many instructions" },

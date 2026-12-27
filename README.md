@@ -49,7 +49,7 @@ If an instruction stops a critical vulnerability from being fixed, maint sends a
 
 Instructions can also live in a `MAINT.md` in the repository, where they are reviewed like code. That file is optional, and what it says counts as well. When two instructions disagree, the stricter one decides.
 
-A package that is only there because another one needs it gets no ticket for merely being old. Those with known vulnerabilities share one ticket for each lockfile. A notice that nobody maintains a package any more isn't a vulnerability, so it changes nothing unless you ask for it.
+A package that is only there because another one needs it gets no ticket for merely being old. Those with known vulnerabilities share one ticket for each lockfile. A package that nobody maintains any more gets no ticket for merely being old either, because its last release may only announce the end. Ask for it if you want to know about those.
 
 # Run it on a Mac mini
 
