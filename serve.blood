@@ -28,7 +28,7 @@ pub fn note_result(p: Project, failure: str) needs { sql.Db, std.sys.Clock } fai
     if !p.live { return () }
     let since = std.num.max(p.worked_at, p.added_at)
     if now_seconds() - since < PATIENT { return () }
-    raise_alert(p.id, "maint", "since $since", "maint hasn't been able to check ${p.name} for a day", "Nothing about ${p.name} is being watched until this is fixed. The last problem was:\n\n$failure")?
+    raise_alert(p.id, "stuck", "maint", "since $since", "maint hasn't been able to check ${p.name} for a day", "Nothing about ${p.name} is being watched until this is fixed. The last problem was:\n\n$failure")?
 }
 
 /// Runs maint itself once more. A separate process can't take the schedule down with it.

@@ -91,8 +91,13 @@ CREATE TABLE accounts(
 CREATE TABLE sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
 "#
 
+priv const SCHEMA_V4: str = r#"
+ALTER TABLE alerts ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+UPDATE alerts SET kind = CASE WHEN subject = 'maint' THEN 'stuck' WHEN target <> '' THEN 'decision' ELSE 'undecided' END;
+"#
+
 pub fn migrate() needs { sql.Db } fails { Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }, sql.Migration { version: 2, name: "bundles and schedule", up: SCHEMA_V2 }, sql.Migration { version: 3, name: "browser", up: SCHEMA_V3 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
+    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }, sql.Migration { version: 2, name: "bundles and schedule", up: SCHEMA_V2 }, sql.Migration { version: 3, name: "browser", up: SCHEMA_V3 }, sql.Migration { version: 4, name: "kinds of alert", up: SCHEMA_V4 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
 }
 
 priv fn storage(e: sql.Error) -> Error { Error.Storage { message: "Database error: ${std.text.show(e)}" } }
@@ -323,6 +328,12 @@ pub fn retarget_ticket(uid: str, target: str, holes: str) needs { sql.Db } fails
     run_sql(sql"UPDATE tickets SET target = $target, holes = $holes WHERE uid = $uid")?
 }
 
+/// The kinds of alert, which the owner can let through at night one by one:
+/// - decision: an instruction forbids the fix for something critical
+/// - undecided: something critical waits for a model that stays away
+/// - stuck: maint can't do its job
+pub const KINDS: [str; 3] = ["decision", "undecided", "stuck"]
+
 /// Something that interrupts the owner. `state` is one of:
 /// - held: it still has to be sent
 /// - sent: it repeats on the owner's phone
@@ -336,6 +347,7 @@ pub struct AlertRow {
     pub project_id: i64
     pub project: str
     pub live: bool
+    pub kind: str
     pub subject: str
     pub title: str
     pub message: str
@@ -350,18 +362,23 @@ pub struct AlertRow {
     pub made_at: i64
 }
 
-priv const ALERT: str = "SELECT a.id, a.project_id, p.name AS project, p.live, a.subject, a.title, a.message, a.state, a.receipt, a.target, a.instruction, a.until, a.answered_by, a.answered_at, a.made_at FROM alerts a JOIN projects p ON p.id = a.project_id"
+priv const ALERT: str = "SELECT a.id, a.project_id, p.name AS project, p.live, a.kind, a.subject, a.title, a.message, a.state, a.receipt, a.target, a.instruction, a.until, a.answered_by, a.answered_at, a.made_at FROM alerts a JOIN projects p ON p.id = a.project_id"
 
 /// Raises an alert unless the same one was raised before. It is only sent later.
-pub fn raise_alert(project: i64, subject: str, cause: str, title: str, message: str) needs { sql.Db, std.sys.Clock } fails { Error } {
-    raise_conflict(project, subject, cause, title, message, "", "")?
+pub fn raise_alert(project: i64, kind: str, subject: str, cause: str, title: str, message: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    keep_alert(project, kind, subject, cause, title, message, "", "")?
 }
 
 /// Raises an alert that the owner has to answer: whether `target` may be used although
 /// `instruction` forbids it. When an accepted risk has run out, it is raised again.
 pub fn raise_conflict(project: i64, subject: str, cause: str, title: str, message: str, target: str, instruction: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    keep_alert(project, "decision", subject, cause, title, message, target, instruction)?
+}
+
+priv fn keep_alert(project: i64, kind: str, subject: str, cause: str, title: str, message: str, target: str, instruction: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    if !is_one_of(kind, KINDS) { fail invalid("maint doesn't know that kind of alert.") }
     let now = now_seconds()
-    run_sql(sql"INSERT INTO alerts(project_id, subject, cause, title, message, target, instruction, state, made_at) VALUES($project, $subject, $cause, $title, $message, $target, $instruction, 'held', $now) ON CONFLICT(project_id, subject, cause) DO UPDATE SET state = CASE WHEN alerts.state = 'over' THEN 'sent' WHEN alerts.state = 'kept' AND alerts.until <= $now THEN 'held' ELSE alerts.state END")?
+    run_sql(sql"INSERT INTO alerts(project_id, kind, subject, cause, title, message, target, instruction, state, made_at) VALUES($project, $kind, $subject, $cause, $title, $message, $target, $instruction, 'held', $now) ON CONFLICT(project_id, subject, cause) DO UPDATE SET state = CASE WHEN alerts.state = 'over' THEN 'sent' WHEN alerts.state = 'kept' AND alerts.until <= $now THEN 'held' ELSE alerts.state END")?
 }
 
 /// What the owner answered to an alert, or how far it got.
@@ -441,9 +458,16 @@ pub fn set_setting(name: str, value: str) needs { sql.Db } fails { Error } {
     run_sql(sql"INSERT INTO settings(name, value) VALUES($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value")?
 }
 
-/// The hours between which nothing is sent. The same hour twice means that there are none.
+/// The hours between which alerts wait. The same hour twice means that there are none.
 pub fn night() -> (i64, i64) needs { sql.Db } fails { Error } {
     (std.num.parse_i64(setting("night_from")?) ?? 22, std.num.parse_i64(setting("night_to")?) ?? 8)
+}
+
+/// The kinds of alert that don't wait at night. None, unless the owner chose some.
+pub fn night_kinds() -> Vec<str> needs { sql.Db } fails { Error } {
+    let out: Vec<str> = []
+    for k in setting("night_kinds")?.split(",") { if is_one_of(k, KINDS) { out.push(k.clone()) } }
+    out
 }
 
 // ---- Jobs: short work that a page asks for, done by another process ----

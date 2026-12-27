@@ -88,6 +88,10 @@ textarea { min-height: 168px; font-size: 17px; line-height: 1.55; resize: vertic
 .fields { display: grid; gap: 18px; max-width: 560px; }
 .fields.wide { max-width: none; }
 .inline { display: inline-block; width: auto; margin: 0 4px; }
+fieldset { margin: 18px 0 0; padding: 0; border: 0; }
+legend { padding: 0; font-weight: 600; }
+.tick { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; font-weight: 400; max-width: 66ch; }
+.tick input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--blue); transform: translateY(2px); }
 
 /* The projects */
 .projects a { display: grid; grid-template-columns: minmax(130px, 1fr) 2fr; gap: 4px 20px; padding: 16px 22px; color: inherit; text-decoration: none; border-top: 1px solid var(--rule); }
@@ -515,8 +519,15 @@ function alertPage(id) {
     : rows('Answered', [a.target ? answered(a) : h('li', null, h('b', null, a.title), h('p', null, a.message))]))])
 }
 
+/** The kinds of alert, as the owner chooses them. */
+const KINDS = {
+  decision: 'An instruction blocks a critical fix, and you have to decide.',
+  undecided: 'A critical vulnerability has been waiting for hours, because the model is away.',
+  stuck: 'maint hasn’t been able to check a project for a day.',
+}
+
 function settingsPage() {
-  show('Settings', [part('settings', [all.model, all.night_from, all.night_to], () => {
+  show('Settings', [part('settings', [all.model, all.night_from, all.night_to, all.night_kinds], () => {
     const model = h('select', null, h('option', { value: all.model }, all.model)), note = h('small', null, 'Asking the model server what it has.')
     job('models').then((names) => {
       note.textContent = 'It reads your instructions and judges what needs doing.'
@@ -524,14 +535,16 @@ function settingsPage() {
     }).catch((e) => { note.textContent = "The model server couldn't be asked. " + e.message })
     const hours = (at) => Array.from({ length: 24 }, (_, i) => h('option', { value: i, selected: i === at }, clock(i)))
     const from = h('select.inline', { 'aria-label': 'From' }, hours(all.night_from)), to = h('select.inline', { 'aria-label': 'Until' }, hours(all.night_to))
-    const none = h('p.quiet', { style: 'margin-top:10px' }), tell = () => { none.textContent = from.value === to.value ? 'Alerts come at any hour.' : 'An alert that comes up in these hours waits until ' + clock(+to.value) + '. If the problem is over by then, it is dropped.' }
+    const ticks = Object.keys(KINDS).map((k) => h('input', { type: 'checkbox', value: k, checked: all.night_kinds.includes(k) }))
+    const through = h('fieldset', null, h('legend', null, 'Let these through anyway'), ticks.map((t) => h('label.tick', null, t, KINDS[t.value])))
+    const none = h('p.quiet', { style: 'margin-top:10px' }), tell = () => { through.hidden = from.value === to.value; none.textContent = through.hidden ? 'Alerts come at any hour.' : 'An alert that comes up in these hours waits until ' + clock(+to.value) + '. If the problem is over by then, it is dropped.' }
     from.addEventListener('change', tell); to.addEventListener('change', tell); tell()
     const test = h('button.btn', { onclick: async () => { test.disabled = true; try { await job('alert'); toast('Sent. It should be on your phone now.') } catch (e) { toast(e.message) } test.disabled = false } }, 'Send a test alert')
     return [h('div.head', null, h('div', null, h('h1', null, 'Settings'))),
       h('section.sheet', null, h('header', null, h('h2', null, 'Alerts on your phone')), h('div.pad', null,
         h('p.quiet', { style: 'margin-bottom:12px' }, 'maint only interrupts you when one of your instructions blocks a critical fix, or when it can’t do its job.'),
-        h('p', null, 'Quiet from', from, 'until', to), none,
-        h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'settings', { night_from: +from.value, night_to: +to.value }), 'Saved.') }, 'Save quiet hours'), test))),
+        h('p', null, 'Quiet from', from, 'until', to), none, through,
+        h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'settings', { night_from: +from.value, night_to: +to.value, night_kinds: ticks.filter((t) => t.checked).map((t) => t.value) }), 'Saved.') }, 'Save quiet hours'), test))),
       h('section.sheet', null, h('header', null, h('h2', null, 'Model')), h('div.pad', null,
         h('div.fields', null, h('label', null, 'Which one maint uses', note, model)),
         h('div.actions', null, h('button.btn.main', { onclick: () => act(() => api('PATCH', 'settings', { model: model.value }), 'Saved.') }, 'Use this model')))),

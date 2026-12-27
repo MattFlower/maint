@@ -123,7 +123,7 @@ layer Notifier.Fake(answer: Receipt): Notifier needs { sql.Db } {
 test "alerts wait at night, repeat until acknowledged, and then stop" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let p = prepare()?
-        raise_alert(p.id, "s", "c", "Title", "Message")?
+        raise_alert(p.id, "undecided", "s", "c", "Title", "Message")?
         let run = Run {}
         provide { std.sys.Clock.Test, Notifier.Fake(.Expired) } {
             // The test clock starts at midnight.
@@ -142,6 +142,49 @@ test "alerts wait at night, repeat until acknowledged, and then stop" {
             assert open_alerts()?.is_empty()
         }
     }
+}
+
+test "only the kinds that the owner chose come through at night" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide { std.sys.Clock.Test, Notifier.Fake(.Expired) } {
+        let p = prepare()?
+        raise_conflict(p.id, "a", "c", "Decide", "Message", "2.0", "Never.")?
+        raise_alert(p.id, "undecided", "b", "c", "Waiting", "Message")?
+        raise_alert(p.id, "stuck", "maint", "c", "Stuck", "Message")?
+        let run = Run {}
+        assert night_kinds()?.is_empty()
+        deliver_alerts("", mut run)?
+        assert count("fake_tickets")? == 0
+        set_setting("night_kinds", "decision,stuck")?
+        deliver_alerts("", mut run)?
+        assert count("fake_tickets")? == 2
+        assert count("fake_tickets WHERE body = 'Waiting'")? == 0
+        // What came through keeps repeating at night, and the rest still comes in the morning.
+        set_setting("night_kinds", "stuck")?
+        deliver_alerts("", mut run)?
+        assert count("fake_tickets WHERE body = 'Stuck'")? == 2 && count("fake_tickets")? == 3
+        std.sys.Clock.Test.advance(std.time.seconds(9 * 3600))
+        deliver_alerts("", mut run)?
+        assert count("fake_tickets WHERE body = 'Waiting'")? == 1
+    } }
+}
+
+test "every alert that maint raises has its kind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        let p = prepare()?
+        let s = Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") }
+        let _ = one_run(p, s, capped(), "1.2.4", false)?
+        assert open_alerts()?[0].kind == "decision"
+        drop_alerts(p.id, s.key())?
+        std.sys.Clock.Test.advance(std.time.seconds(25 * 3600))
+        let run = Run {}
+        provide { Web.Offline, Model.Script([], FINE), Tracker.Fake(false) } { settle(p, nowhere(), "", Instructions {}, [s.clone()], true, mut run)? }
+        assert open_alerts()?[0].kind == "undecided"
+        drop_alerts(p.id, s.key())?
+        note_result(p, "The model is gone.")?
+        assert open_alerts()?[0].kind == "stuck"
+        assert (try raise_alert(p.id, "weather", "s", "c", "Title", "Message")) is .Err(Error.Invalid { .. })
+    } }
 }
 
 /// A run over a lockfile with packages that are only there because others need them.
@@ -230,7 +273,7 @@ test "removing a project removes what belongs to it" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let p = prepare()?
         let _ = one_run(p, foo("1.2.0"), capped(), "1.2.3", false)?
-        raise_alert(p.id, "s", "c", "Title", "Message")?
+        raise_alert(p.id, "undecided", "s", "c", "Title", "Message")?
         remove_project(p.id)?
         for t in ["projects", "decisions", "tickets", "alerts"] { assert count(t)? == 0 }
     }

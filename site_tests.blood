@@ -154,7 +154,7 @@ test "a preview sends no alerts" {
         std.sys.Clock.Test.advance(std.time.seconds(12 * 3600))
         let p = prepare()?
         set_live(p, false)?
-        raise_alert(p.id, "s", "c", "Title", "Message")?
+        raise_alert(p.id, "undecided", "s", "c", "Title", "Message")?
         let run = Run {}
         provide { Notifier.Fake(.Waiting) } { deliver_alerts("", mut run)? }
         assert count("fake_tickets")? == 0
@@ -292,7 +292,7 @@ test "answers, settings and jobs are checked before they are kept" {
         let token = with_ada()?
         let p = create_project("app", "o/app", "APP", "")?
         raise_conflict(p.id, "s", "c", "Title", "Message", "2.0", "Never.")?
-        raise_alert(p.id, "maint", "c", "Down", "Message")?
+        raise_alert(p.id, "stuck", "maint", "c", "Down", "Message")?
         let ask = open_alerts()?[0].id
         let notice = open_alerts()?[1].id
         set_alert(ask, "sent", "secret-receipt")?
@@ -308,13 +308,26 @@ test "answers, settings and jobs are checked before they are kept" {
 
             assert send(.Patch, "/api/settings", token, r#"{"night_from":24}"#).status == 422
             assert send(.Patch, "/api/settings", token, r#"{"night_from":0,"night_to":6,"model":"other"}"#).status == 200
-            assert night()? == (0, 6) && chosen_model("m")? == "other"
+            assert night()? == (0, 6) && chosen_model("m")? == "other" && night_kinds()?.is_empty()
+            assert send(.Patch, "/api/settings", token, r#"{"night_from":1,"night_kinds":["stuck","weather"]}"#).status == 422
+            assert night()? == (0, 6) && night_kinds()?.is_empty()
+            assert send(.Patch, "/api/settings", token, r#"{"night_kinds":["decision","stuck"]}"#).status == 200
+            assert send(.Get, "/api/overview", token, "").body_text()?.contains(r#""night_kinds":["decision","stuck"]"#)
+            // What isn't named stays as it is, and an empty list lets nothing through again.
+            assert send(.Patch, "/api/settings", token, r#"{"night_to":7}"#).status == 200
+            assert night()? == (0, 7) && night_kinds()? == ["decision", "stuck"]
+            assert send(.Patch, "/api/settings", token, r#"{"night_kinds":[]}"#).status == 200
+            assert night_kinds()?.is_empty()
 
             assert send(.Post, "/api/jobs", token, r#"{"kind":"rm -rf"}"#).status == 422
             assert send(.Post, "/api/jobs", token, r#"{"kind":"teams"}"#).body_text()? == send(.Post, "/api/jobs", token, r#"{"kind":"teams"}"#).body_text()?
             assert waiting_jobs()?.len() == 1
         }
     }
+}
+
+test "the settings offer every kind of alert" {
+    for k in KINDS { assert PAGE_JS.contains("\n  $k: '") }
 }
 
 test "a piped password is the first line only" {

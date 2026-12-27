@@ -1,4 +1,4 @@
-/// Interrupts the owner. Only code decides when, and nothing gets through at night.
+/// Interrupts the owner. Only code decides when, and at night only what the owner lets through.
 namespace maint
 
 @derive(Copy, Eq, Show)
