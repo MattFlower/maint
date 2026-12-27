@@ -106,4 +106,6 @@ bin/maint scan ~/code/myapp --dry-run
 
 `model_tests.blood` holds the cases that a model has to get right every time. They need the real model and take about 8 minutes: `MAINT_MODEL=NAME BLOOD_NO_VERDICT_CACHE=1 blood test --tag model --show-output`.
 
+`just deploy` runs the tests, pushes what is committed to `main`, waits for GitHub to build it, and installs it on `prismatic`. For another Mac: `just host=NAME url=ADDRESS deploy`. It doesn't run the model tests, so run those first after changing a prompt.
+
 Every push to `main` is tested, built and published as `ghcr.io/mattflower/maint:latest` for arm64. To build the image yourself, run `container build --cpus 6 --memory 8G -t maint:dev .`, because Apple's builder barely moves with its usual 2 GB, and then `deploy/maint-mini install --image maint:dev --model-url URL`.
