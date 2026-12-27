@@ -1,0 +1,67 @@
+/// Types shared by everything in maint.
+namespace maint
+
+/// Everything that can go wrong, already phrased for the person who runs maint.
+@derive(Eq, Show)
+pub enum Error {
+    /// What was asked for can't work.
+    Invalid { message: str }
+    NotFound { message: str }
+    /// Another program or service failed.
+    Outside { message: str }
+    Storage { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .Outside { message } => message.clone(),
+        .Storage { message } => message.clone(),
+    }
+}
+
+priv fn invalid(move message: str) -> Error { Error.Invalid { message } }
+priv fn outside(move message: str) -> Error { Error.Outside { message } }
+
+/// One published version. The age is calculated here, so the model never does date arithmetic.
+@derive(std.Json, Eq, Show)
+pub struct Release {
+    pub version: str
+    pub age_hours: Option<i64> = .None
+    pub prerelease: bool = false
+    pub notes: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Vulnerability {
+    pub id: str
+    /// "critical", "high", "medium", "low" or "unknown".
+    pub severity: str
+    pub summary: str = ""
+    /// The first safe version of each affected range.
+    pub fixed_in: Vec<str> = []
+}
+
+/// One thing that may need work, with everything that is known about it. Nothing is left out or
+/// judged here; that is up to `MAINT.md` and the model.
+@derive(std.Json, Eq, Show)
+pub struct Subject {
+    pub name: str
+    pub ecosystem: str = ""
+    /// The file that names it.
+    pub source: str = ""
+    pub installed: str = ""
+    pub releases: Vec<Release> = []
+    pub vulnerabilities: Vec<Vulnerability> = []
+}
+
+pub fn Subject.has_critical(s: Subject) -> bool {
+    for v in s.vulnerabilities { if v.severity == "critical" { return true } }
+    false
+}
+
+/// CVSS scores as the words people use for them.
+pub fn severity_name(score: f64) -> str {
+    if score >= 9.0 { "critical" } else if score >= 7.0 { "high" } else if score >= 4.0 { "medium" } else if score > 0.0 { "low" } else { "unknown" }
+}

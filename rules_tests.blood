@@ -1,0 +1,73 @@
+/// Tests for version order and for the rules that make MAINT.md binding.
+namespace maint
+
+priv fn foo(installed: str) -> Subject {
+    Subject {
+        name: "libfoo",
+        installed: installed.clone(),
+        releases: [
+            Release { version: "1.2.0", age_hours: .Some(9600) },
+            Release { version: "1.2.3", age_hours: .Some(4800) },
+            Release { version: "1.2.4", age_hours: .Some(2160) },
+            Release { version: "1.4.0", age_hours: .Some(10) },
+        ],
+    }
+}
+priv fn critical(fix: str) -> Vulnerability { Vulnerability { id: "CVE-1", severity: "critical", fixed_in: [fix.clone()] } }
+priv fn cap() -> Rule { Rule { subject: "LibFoo", max_version: .Some("1.2.3"), sentence: "Don't upgrade past version 1.2.3 of libfoo." } }
+
+test "versions sort the way people expect" {
+    let order = ["0.9", "1.0.0-alpha1", "1.0.0-beta.2", "1.0.0-rc.1", "1.0.0-rc.10", "1.0", "1.0.0.post1", "1.0.1", "1.2.9", "1.2.10", "v1.3", "2.0.0-SNAPSHOT", "2.0.0"]
+    for i in 0..order.len() {
+        for j in 0..order.len() {
+            let got = compare_versions(order[i], order[j])
+            assert (got < 0) == (i < j)
+            assert (got == 0) == (i == j)
+        }
+    }
+}
+
+test "spellings of one version are equal" {
+    assert compare_versions("v1.2.0", "1.2") == 0
+    assert compare_versions("1.2.0+build.7", "1.2.0") == 0
+    assert compare_versions("33.0.0-jre", "33.0.0") == 0
+    assert compare_versions("1.0rc1", "1.0.0-rc.1") == 0
+}
+
+test "pre-releases are recognised" {
+    for v in ["2.1.0-alpha1", "1.0rc1", "3.0.0-next.4", "1.0.dev3"] { assert is_prerelease(v) }
+    for v in ["1.2.3", "33.0.0-jre", "1.0.post1", "v2"] { assert !is_prerelease(v) }
+}
+
+test "a limit allows its own version and nothing above" {
+    assert broken_rule([cap()], foo("1.2.0"), "1.2.3") is .None
+    assert broken_rule([cap()], foo("1.2.0"), "1.2.4") is .Some(_)
+    assert broken_rule([cap()], foo("1.2.0"), "v1.4.0") is .Some(_)
+    assert broken_rule([cap()], Subject { name: "other", ..foo("1.2.0") }, "9.0") is .None
+}
+
+test "a waiting time holds until it has passed, or a critical vulnerability lifts it" {
+    let wait = Rule { subject: "libfoo", min_age_hours: .Some(24), unless_critical: true, sentence: "Wait a day." }
+    assert broken_rule([wait.clone()], foo("1.2.3"), "1.4.0") is .Some(_)
+    assert broken_rule([wait.clone()], foo("1.2.3"), "1.2.4") is .None
+    assert broken_rule([wait.clone()], foo("1.2.3"), "1.5.0") is .Some(_)
+    let urgent = Subject { vulnerabilities: [critical("1.4.0")], ..foo("1.2.3") }
+    assert broken_rule([wait.clone()], urgent, "1.4.0") is .None
+}
+
+test "a critical vulnerability above the limit is a conflict" {
+    let s = Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") }
+    assert find_conflict([cap()], s) == .Some(Conflict { vulnerability: "CVE-1", fixed_in: "1.2.4", sentence: cap().sentence })
+    assert find_conflict([], s) is .None
+}
+
+test "no conflict while an allowed version fixes it" {
+    assert find_conflict([cap()], Subject { vulnerabilities: [critical("1.2.2")], ..foo("1.2.0") }) is .None
+    let either = Vulnerability { id: "CVE-1", severity: "critical", fixed_in: ["1.2.1", "1.4.0"] }
+    assert find_conflict([cap()], Subject { vulnerabilities: [either], ..foo("1.2.0") }) is .None
+}
+
+test "only critical vulnerabilities make a conflict" {
+    let high = Vulnerability { id: "CVE-1", severity: "high", fixed_in: ["1.2.4"] }
+    assert find_conflict([cap()], Subject { vulnerabilities: [high], ..foo("1.2.3") }) is .None
+}

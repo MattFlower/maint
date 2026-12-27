@@ -1,0 +1,91 @@
+/// The exact rules maint takes from `MAINT.md`. The prose stays the source: a rule only exists so
+/// that code, and not a model's judgment, stops a ticket that goes against it.
+namespace maint
+
+@derive(std.Json, Eq, Show)
+pub struct Rule {
+    pub subject: str
+    /// Never go above this version.
+    pub max_version: Option<str> = .None
+    /// Only use a version that has been out this long.
+    pub min_age_hours: Option<i64> = .None
+    /// Leave the subject alone altogether.
+    pub never: bool = false
+    /// The rule doesn't hold while the installed version has a critical vulnerability.
+    pub unless_critical: bool = false
+    /// The words in `MAINT.md` that the rule comes from.
+    pub sentence: str
+}
+
+priv fn same_name(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim())
+}
+
+/// Says why `rule` forbids moving `s` to `target`, or nothing when it allows it.
+priv fn objection(rule: Rule, s: Subject, target: str) -> Option<str> {
+    if !same_name(rule.subject, s.name) { return .None }
+    if rule.unless_critical && s.has_critical() { return .None }
+    if rule.never { return .Some("${s.name} must be left alone") }
+    if rule.max_version is .Some(max) && compare_versions(target, max) > 0 {
+        return .Some("${s.name} must not go above $max, and $target does")
+    }
+    if rule.min_age_hours is .Some(hours) {
+        for r in s.releases {
+            if compare_versions(r.version, target) == 0 && r.age_hours is .Some(age) {
+                if age >= hours { return .None }
+                return .Some("${s.name} $target is $age hours old and has to be $hours")
+            }
+        }
+        // A version nobody has seen can't be shown to be old enough.
+        return .Some("the age of ${s.name} $target isn't known, and it has to be $hours hours old")
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Broken { pub sentence: str, pub why: str }
+
+/// The first rule that forbids moving `s` to `target`.
+pub fn broken_rule(rules: [Rule], s: Subject, target: str) -> Option<Broken> {
+    for r in rules {
+        if objection(r, s, target) is .Some(why) { return .Some(Broken { sentence: r.sentence.clone(), why }) }
+    }
+    .None
+}
+
+/// A critical vulnerability whose every fix is forbidden by a rule.
+@derive(Eq, Show)
+pub struct Conflict { pub vulnerability: str, pub fixed_in: str, pub sentence: str }
+
+/// Finds a conflict that only the owner can settle. This is code so that it can't be overlooked,
+/// and so that it still works while the model is unreachable.
+pub fn find_conflict(rules: [Rule], s: Subject) -> Option<Conflict> {
+    for v in s.vulnerabilities {
+        if v.severity != "critical" { continue }
+        let blocked: Option<Conflict> = .None
+        let open = false
+        for fix in v.fixed_in {
+            // A fix for an older line of versions is no way forward.
+            if compare_versions(fix, s.installed) <= 0 { continue }
+            match way_to(rules, s, fix) {
+                .None => open = true,
+                .Some(broken) => {
+                    if blocked is .None { blocked = .Some(Conflict { vulnerability: v.id.clone(), fixed_in: fix.clone(), sentence: broken.sentence.clone() }) }
+                }
+            }
+        }
+        if !open && blocked.is_some() { return blocked }
+    }
+    .None
+}
+
+/// Nothing when some release at or above `fix` is allowed, and otherwise what forbids `fix`.
+priv fn way_to(rules: [Rule], s: Subject, fix: str) -> Option<Broken> {
+    let first = broken_rule(rules, s, fix)
+    if first is .None { return .None }
+    for r in s.releases {
+        if r.prerelease || compare_versions(r.version, fix) < 0 { continue }
+        if broken_rule(rules, s, r.version) is .None { return .None }
+    }
+    first
+}

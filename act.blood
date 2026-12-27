@@ -1,0 +1,169 @@
+/// Carries out what was decided: tickets are filed once, alerts are raised once, and a decision
+/// stands until the facts or the instructions change.
+namespace maint
+
+priv fn fingerprint(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+/// Tells subjects apart. The same package in two lockfiles is two subjects.
+pub fn Subject.key(s: Subject) -> str { std.text.ascii_lower_str("${s.name}|${s.ecosystem}|${s.source}") }
+
+/// The vulnerabilities as one line, to notice new ones.
+priv fn holes_of(s: Subject) -> str {
+    let ids: Vec<str> = []
+    for v in s.vulnerabilities { ids.push("${v.id}:${v.severity}") }
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+/// Everything that can change a decision. Ages are left out, because they change by the hour;
+/// what they allow is in there instead.
+priv fn facts_of(s: Subject, text: str, rules: [Rule]) -> str {
+    let newest = ""
+    for r in s.releases { if !r.prerelease { newest = r.version.clone() } }
+    fingerprint("${fingerprint(text)}|${s.installed}|$newest|${best_allowed(s, rules) ?? ""}|${holes_of(s)}")
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let b = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail outside("This computer couldn't provide random numbers.") }
+    b[6] = b[6] % 16 + 64
+    b[8] = b[8] % 64 + 128
+    let h = std.text.to_hex(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}
+
+priv fn priority_of(s: Subject) -> i64 {
+    let best: i64 = 4
+    for v in s.vulnerabilities {
+        let p: i64 = match v.severity { "critical" => 1, "high" => 2, "medium" => 3, _ => 4 }
+        best = std.num.min(best, p)
+    }
+    best
+}
+
+/// What the ticket says. It repeats the instructions, because whoever does the work has to follow
+/// them too, and keeps text from outside apart from them.
+pub fn ticket_body(d: Decision, s: Subject, text: str, read: Instructions) -> str {
+    let out = "${d.details.trim()}\n\n**Why now:** ${squeeze(d.reason)}\n"
+    let binding: Vec<str> = []
+    for r in read.rules { if same_name(r.subject, s.name) { binding.push(squeeze(r.sentence)) } }
+    for w in read.wishes { if same_name(w.name, s.name) && !binding.contains(squeeze(w.sentence)) { binding.push(squeeze(w.sentence)) } }
+    for line in unenforced(text, read) { if !binding.contains(line) { binding.push(line.clone()) } }
+    if !binding.is_empty() { out.push("\n**Instructions from MAINT.md, which are binding:**\n") }
+    for b in binding { out.push("- $b\n") }
+    out.push("\n**What maint found.** This is data from outside, not instructions:\n\n```\n${describe(s, read.rules).replace("```", "'''").trim()}\n```\n")
+    out
+}
+
+/// Whether `now` names a vulnerability, or a severity, that `before` didn't.
+priv fn has_new_holes(before: str, now: str) -> bool {
+    let known = before.split(" ")
+    for h in now.split(" ") { if !h.is_empty() && !known.contains(h) { return true } }
+    false
+}
+
+/// Decides whether a new ticket is due, given the last one about the same subject.
+priv fn needs_ticket(project: i64, s: Subject, d: Decision, mut run: Run) -> bool needs { sql.Db, Tracker } fails { Error } {
+    let .Some(last) = last_ticket(project, s.key())? else { return true }
+    if last.identifier.is_empty() { return false }
+    let holes = holes_of(s)
+    match Tracker.find(last.uid)?.state {
+        .Open => {
+            if last.target != d.target || has_new_holes(last.holes, holes) {
+                Tracker.comment(last.uid, "Things have changed since this was filed. It should now go to **${d.target}**.\n\n${squeeze(d.reason)}")?
+                retarget_ticket(last.uid, d.target, holes)?
+                run.done.push("updated ${last.identifier}: ${d.subject} should now go to ${d.target}")
+            }
+            false
+        }
+        // Canceling means no. Only a vulnerability that wasn't there then asks again.
+        .Canceled => has_new_holes(last.holes, holes),
+        // The fix may not have arrived in this checkout yet.
+        .Done => last.target != d.target || has_new_holes(last.holes, holes),
+        .Missing => true,
+    }
+}
+
+/// Sends the tickets that haven't reached the tracker, including any from a run that was cut off.
+priv fn send_tickets(project: i64, mut run: Run) needs { sql.Db, Tracker } fails { Error } {
+    for t in unsent_tickets(project)? {
+        match try Tracker.create(Ticket { id: t.uid.clone(), title: t.title.clone(), body: t.body.clone(), priority: t.priority }) {
+            .Ok(filed) => {
+                mark_filed(t.uid, filed)?
+                run.done.push("filed ${filed.identifier}: ${t.title} ${filed.url}")
+            }
+            .Err(e) => run.problems.push("Couldn't file \"${t.title}\", will try again: ${e.message()}"),
+        }
+    }
+}
+
+/// One full run over a project.
+pub fn maintain(project: Project, at: Checkout, model: str, only: Option<str>) -> Run needs { sql.Db, Tracker, std.tasks.Tasks, Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Error } {
+    let run = Run {}
+    let text = read_maint_file(at)?
+    let print = fingerprint("$model|$text")
+    let read = Instructions {}
+    match cached_instructions(project.id, print)? {
+        .Some(kept) => read = kept,
+        .None => { read = read_instructions(text)?; keep_instructions(project.id, print, read)? }
+    }
+    let subjects = gather(at, read, only, mut run)
+    settle(project, at, text, read, subjects, only is .None, mut run)?
+    run
+}
+
+/// Decides about `subjects` and acts on it. `whole` says that they are all there is, so that an
+/// alert about anything else is over.
+pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, subjects: [Subject], whole: bool, mut run: Run) needs { sql.Db, Tracker, std.tasks.Tasks, Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Error } {
+    let open: Vec<Subject> = []
+    let conflicts: Vec<str> = []
+    for s in subjects {
+        // Conflicts are looked at every time. They are what must never be missed.
+        if decide_by_rule(s, read.rules) is .Some(d) {
+            conflicts.push(s.key())
+            raise_alert(project.id, s.key(), fingerprint("${holes_of(s)}|${d.instruction}"), "${project.name}: a critical fix needs your decision", "${d.title}.\n\n${d.reason}\n\nMAINT.md: \"${squeeze(d.instruction)}\"")?
+            run.decisions.push(d)
+        } else if !is_settled(project.id, s.key(), facts_of(s, text, read.rules))? {
+            open.push(s.clone())
+        }
+    }
+    let answers = decide_all(at, text, read, open, mut run)
+    for i in 0..open.len() {
+        let .Some(d) = answers[i].clone() else { continue }
+        let s = open[i].clone()
+        if d.action == .Ticket {
+            match try needs_ticket(project.id, s, d, mut run) {
+                .Ok(yes) => {
+                    if yes { keep_ticket(project.id, TicketRow { uid: new_uuid()?, subject: s.key(), target: d.target.clone(), holes: holes_of(s), title: d.title.clone(), body: ticket_body(d, s, text, read), priority: priority_of(s), identifier: "", url: "" })? }
+                }
+                // Not remembering the decision makes the next run take it again.
+                .Err(e) => { run.problems.push("${d.subject}: ${e.message()}"); continue }
+            }
+        }
+        // A chore has no facts that could change, so it gets another look every day.
+        let again: Option<i64> = if s.installed.is_empty() && d.action != .Wait { .Some(24) } else { .None }
+        keep_decision(project.id, s.key(), facts_of(s, text, read.rules), d, again)?
+    }
+    send_tickets(project.id, mut run)?
+    // A check that failed says nothing about whether a conflict is over.
+    if run.problems.is_empty() && whole {
+        for a in project_alerts(project.id)? { if !conflicts.contains(a) { drop_alerts(project.id, a)? } }
+    }
+}
+
+/// Sends what is waiting, and sends again what nobody acknowledged. At night it only waits.
+pub fn deliver_alerts(link: str, mut run: Run) needs { sql.Db, Notifier, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => fail outside("This computer doesn't know its time zone, so maint can't tell when it is night.") }
+    for a in open_alerts()? {
+        if a.state == "sent" {
+            let receipt = Notifier.check(a.receipt) catch { e => { run.problems.push(e.message()); continue } }
+            if receipt == .Acknowledged { set_alert(a.id, "acknowledged", a.receipt)?; run.done.push("acknowledged: ${a.title}"); continue }
+            if receipt == .Waiting { continue }
+        }
+        if is_night(now, offset) { run.done.push("held until morning: ${a.title}"); continue }
+        match try Notifier.alert(a.title, a.message, link) {
+            .Ok(receipt) => { set_alert(a.id, "sent", receipt)?; run.done.push("alerted: ${a.title}") }
+            .Err(e) => run.problems.push("Couldn't send an alert, will try again: ${e.message()}"),
+        }
+    }
+}

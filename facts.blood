@@ -1,0 +1,321 @@
+/// Gathers facts about a project. These functions report what there is and judge nothing.
+namespace maint
+
+// ---- Dependencies and their vulnerabilities, from osv-scanner ----
+
+@derive(std.Json)
+priv struct OsvEvent { fixed: Option<str> = .None }
+@derive(std.Json)
+priv struct OsvRange { kind: str = "", events: Vec<OsvEvent> = [] }
+@derive(std.Json)
+priv struct OsvName { name: str = "", version: str = "", ecosystem: str = "" }
+@derive(std.Json)
+priv struct OsvAffected { package: Option<OsvName> = .None, ranges: Vec<OsvRange> = [] }
+@derive(std.Json)
+priv struct OsvVulnerability { id: str, summary: Option<str> = .None, details: Option<str> = .None, affected: Vec<OsvAffected> = [] }
+@derive(std.Json)
+priv struct OsvGroup { ids: Vec<str> = [], aliases: Vec<str> = [], max_severity: str = "" }
+@derive(std.Json)
+priv struct OsvPackage { package: OsvName, vulnerabilities: Vec<OsvVulnerability> = [], groups: Vec<OsvGroup> = [] }
+@derive(std.Json)
+priv struct OsvSource { path: str }
+@derive(std.Json)
+priv struct OsvResult { source: OsvSource, packages: Vec<OsvPackage> = [] }
+@derive(std.Json)
+priv struct OsvReport { results: Vec<OsvResult> = [] }
+
+priv fn shorten(text: str, max: u64) -> str {
+    let one = text.trim()
+    if one.len() <= max { return one.clone() }
+    "${one[..one.floor_char_boundary(max)]}…"
+}
+
+priv fn short_path(root: str, path: str) -> str {
+    if !path.starts_with("$root/") { return path.clone() }
+    path[root.len() + 1..].clone()
+}
+
+/// Reads osv-scanner's report. It groups the names one vulnerability goes by, and so does this.
+pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
+    let report = std.json.decode<OsvReport>(json) catch {
+        std.json.Bad { .. } => fail outside("osv-scanner's report couldn't be read.")
+    }
+    let out: Vec<Subject> = []
+    for result in report.results {
+        for p in result.packages {
+            let found: Vec<Vulnerability> = []
+            for g in p.groups {
+                let id = if g.ids.is_empty() { "" } else { g.ids[0].clone() }
+                for a in g.aliases { if a.starts_with("CVE-") { id = a.clone(); break } }
+                let summary = ""
+                let fixed: Vec<str> = []
+                for v in p.vulnerabilities {
+                    if !g.ids.contains(v.id) { continue }
+                    if summary.is_empty() { summary = shorten(v.summary ?? v.details ?? "", 300) }
+                    for a in v.affected {
+                        if a.package is .Some(name) && !same_name(name.name, p.package.name) { continue }
+                        for r in a.ranges { for e in r.events {
+                            // Git ranges name commits, which aren't versions anyone can install.
+                            if e.fixed is .Some(f) && f.len() < 40 && !fixed.contains(f) { fixed.push(f.clone()) }
+                        } }
+                    }
+                }
+                fixed.sort_by({ (a: str, b: str) -> Ordering => compare_versions(a, b).cmp(0) })
+                found.push(Vulnerability { id, severity: severity_name(std.num.parse_f64(g.max_severity) ?? 0.0), summary, fixed_in: fixed })
+            }
+            out.push(Subject {
+                name: p.package.name.clone(),
+                ecosystem: p.package.ecosystem.clone(),
+                source: short_path(root, result.source.path),
+                installed: p.package.version.clone(),
+                vulnerabilities: found,
+            })
+        }
+    }
+    out
+}
+
+/// Lockfiles that osv-scanner understands, each with the file next to it that names the direct
+/// dependencies. An empty name means that the lockfile holds only those.
+priv const LOCKFILES: [(str, str); 17] = [
+    ("package-lock.json", "package.json"), ("bun.lock", "package.json"), ("yarn.lock", "package.json"), ("pnpm-lock.yaml", "package.json"),
+    ("Cargo.lock", "Cargo.toml"), ("uv.lock", "pyproject.toml"), ("poetry.lock", "pyproject.toml"), ("pdm.lock", "pyproject.toml"),
+    ("Pipfile.lock", "Pipfile"), ("requirements.txt", ""), ("go.mod", ""), ("pom.xml", ""), ("gradle.lockfile", ""),
+    ("Gemfile.lock", "Gemfile"), ("composer.lock", "composer.json"), ("mix.lock", "mix.exs"), ("packages.lock.json", ""),
+]
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn manifest_for(lockfile: str) -> Option<str> {
+    for l in LOCKFILES { if l.0 == base_name(lockfile) { return .Some(l.1.clone()) } }
+    .None
+}
+
+/// The files that belong to the project, which leaves out anything ignored or merely lying around.
+pub fn tracked_files(root: str) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", root.clone(), "-c", "core.quotePath=false", "ls-files"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail outside("Couldn't run git: ${std.text.show(kind)}") }
+    if !(out.status is .Code { code } && code == 0) { fail outside("git couldn't list the files in $root. ${shorten(out.stderr, 300)}") }
+    let files: Vec<str> = []
+    for f in out.stdout.lines() { if !f.is_empty() { files.push(f.clone()) } }
+    files
+}
+
+/// Runs osv-scanner on the lockfiles in `files`. Each one is named, because the scanner's own
+/// search can skip a whole project without saying so.
+pub fn scan_dependencies(root: str, files: [str]) -> Vec<Subject> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("osv-scanner")
+    for a in ["scan", "source", "--all-packages", "--format", "json"] { std.sys.arg(mut cmd, a) }
+    let locks: Vec<str> = []
+    for f in files {
+        if manifest_for(f) is .None { continue }
+        locks.push(f.clone())
+        std.sys.arg(mut cmd, "--lockfile")
+        std.sys.arg(mut cmd, "$root/$f")
+    }
+    if locks.is_empty() { return [] }
+    std.sys.timeout(mut cmd, 300_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail outside("osv-scanner isn't installed. Run: brew install osv-scanner")
+        std.sys.IoError { kind, .. } => fail outside("Couldn't run osv-scanner: ${std.text.show(kind)}")
+    }
+    if out.timed_out { fail outside("osv-scanner took longer than 5 minutes and was stopped.") }
+    // 1 means that it found vulnerabilities.
+    if !(out.status is .Code { code } && code <= 1) { fail outside("osv-scanner failed. ${shorten(out.stderr, 400)}") }
+    let found = read_osv(root, out.stdout)?
+    if found.is_empty() { fail outside("osv-scanner found no packages in ${std.text.join(locks, ", ")}, which can't be right.") }
+    found
+}
+
+/// Whether a manifest names a package. Other packages are only there because something needs them.
+pub fn names_package(manifest: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    let at: u64 = 0
+    while true {
+        let start = manifest.find_from(name, at) catch { std.NotFound { .. } => return false }
+        let end = start + name.len()
+        let before = start == 0 || !is_name_byte(manifest.byte(start - 1))
+        let after = end == manifest.len() || !is_name_byte(manifest.byte(end))
+        if before && after { return true }
+        at = end
+    }
+    false
+}
+
+priv fn is_name_byte(c: u8) -> bool { is_digit(c) || is_letter(c) || c == '-' || c == '_' || c == '.' || c == '/' || c == '@' }
+
+// ---- Versions, from deps.dev ----
+
+@derive(std.Json)
+priv struct DepsKey { version: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DepsVersion { version_key: DepsKey, published_at: Option<str> = .None, is_deprecated: bool = false }
+@derive(std.Json)
+priv struct DepsPackage { versions: Vec<DepsVersion> = [] }
+
+priv fn deps_system(ecosystem: str) -> Option<str> {
+    match ecosystem {
+        "npm" => .Some("npm"),
+        "PyPI" => .Some("pypi"),
+        "crates.io" => .Some("cargo"),
+        "Go" => .Some("go"),
+        "Maven" => .Some("maven"),
+        "RubyGems" => .Some("rubygems"),
+        "NuGet" => .Some("nuget"),
+        _ => .None,
+    }
+}
+
+priv fn age_hours(published: str, now: std.time.Timestamp) -> Option<i64> {
+    let t = std.time.parse_rfc3339(published) catch { std.Malformed { .. } => return .None }
+    .Some((now.ns - t.ns) / 3_600_000_000_000)
+}
+
+/// Every version that isn't older than `installed`, oldest first. Older ones can't be a way forward.
+pub fn read_versions(json: str, installed: str, now: std.time.Timestamp) -> Vec<Release> fails { Error } {
+    let p = std.json.decode<DepsPackage>(json) catch { std.json.Bad { .. } => fail outside("deps.dev's answer couldn't be read.") }
+    let out: Vec<Release> = []
+    for v in p.versions {
+        let name = v.version_key.version.clone()
+        if !is_version(name) || compare_versions(name, installed) < 0 { continue }
+        let age: Option<i64> = .None
+        if v.published_at is .Some(at) { age = age_hours(at, now) }
+        out.push(Release { version: name.clone(), age_hours: age, prerelease: is_prerelease(name), notes: if v.is_deprecated { "deprecated" } else { "" } })
+    }
+    out.sort_by({ (a: Release, b: Release) -> Ordering => compare_versions(a.version, b.version).cmp(0) })
+    out
+}
+
+pub fn package_versions(ecosystem: str, name: str, installed: str) -> Vec<Release> needs { Web, std.sys.Clock } fails { Error } {
+    let .Some(system) = deps_system(ecosystem) else { return [] }
+    match get_json("https://api.deps.dev/v3/systems/$system/packages/${url_part(name)}", "the versions of $name")? {
+        .Some(json) => read_versions(json, installed, std.sys.Clock.wall())?,
+        .None => [],
+    }
+}
+
+// ---- Support dates, from endoflife.date ----
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EolRelease { name: str, codename: Option<str> = .None, is_eol: bool = false, eol_from: Option<str> = .None, latest: Option<EolLatest> = .None }
+@derive(std.Json)
+priv struct EolLatest { name: Option<str> = .None, date: Option<str> = .None }
+@derive(std.Json)
+priv struct EolProduct { releases: Vec<EolRelease> = [] }
+@derive(std.Json)
+priv struct EolReply { result: EolProduct }
+
+/// Which release lines of a language, system or product still get updates, as lines of text.
+pub fn support_dates(product: str) -> str needs { Web } fails { Error } {
+    let name = std.text.ascii_lower_str(product.trim())
+    let .Some(json) = get_json("https://endoflife.date/api/v1/products/${url_part(name)}/", "support dates")? else {
+        fail Error.NotFound { message: "endoflife.date doesn't know \"$name\". Try a plainer name, such as nodejs, python, debian or postgresql." }
+    }
+    let reply = std.json.decode<EolReply>(json) catch { std.json.Bad { .. } => fail outside("endoflife.date's answer couldn't be read.") }
+    let out = ""
+    for i in 0..std.num.min(reply.result.releases.len(), 12) {
+        let r = reply.result.releases[i].clone()
+        out.push("${r.name}")
+        if r.codename is .Some(c) { out.push(" \"$c\"") }
+        out.push(if r.is_eol { ": no longer supported, ended ${r.eol_from ?? "earlier"}" } else { ": supported until ${r.eol_from ?? "further notice"}" })
+        if r.latest is .Some(l) { out.push(", latest ${l.name ?? "?"} from ${l.date ?? "?"}") }
+        out.push("\n")
+    }
+    out
+}
+
+// ---- Releases and advisories of a GitHub repository ----
+
+@derive(std.Json)
+priv struct GitRelease { tag_name: str, published_at: Option<str> = .None, prerelease: bool = false, draft: bool = false, body: Option<str> = .None }
+@derive(std.Json)
+priv struct GitAffected { vulnerable_version_range: Option<str> = .None, patched_versions: Option<str> = .None }
+@derive(std.Json)
+priv struct GitAdvisory { ghsa_id: str, severity: Option<str> = .None, summary: str = "", withdrawn_at: Option<str> = .None, vulnerabilities: Vec<GitAffected> = [] }
+
+/// Checks that `repo` is a plain owner/name, because it becomes part of an address.
+priv fn check_repo(repo: str) -> str fails { Error } {
+    let text = repo.replace("https://", "").replace("github.com/", "").trim()
+    let parts = text.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { fail invalid("\"$repo\" isn't a GitHub repository. Write it as owner/name.") }
+    "${url_part(parts[0])}/${url_part(parts[1])}"
+}
+
+pub fn read_releases(json: str, now: std.time.Timestamp) -> Vec<Release> fails { Error } {
+    let list = std.json.decode<Vec<GitRelease>>(json) catch { std.json.Bad { .. } => fail outside("GitHub's list of releases couldn't be read.") }
+    let out: Vec<Release> = []
+    for r in list {
+        if r.draft || !is_version(r.tag_name) { continue }
+        let age: Option<i64> = .None
+        if r.published_at is .Some(at) { age = age_hours(at, now) }
+        out.push(Release { version: r.tag_name.clone(), age_hours: age, prerelease: r.prerelease || is_prerelease(r.tag_name), notes: shorten(r.body ?? "", 600) })
+    }
+    out.sort_by({ (a: Release, b: Release) -> Ordering => compare_versions(a.version, b.version).cmp(0) })
+    out
+}
+
+/// Whether `version` is inside a range such as `>= 0.0.19, < 0.0.23`.
+pub fn in_range(version: str, range: str) -> bool {
+    for part in range.split(",") {
+        let p = part.trim()
+        let n: u64 = 0
+        while n < p.len() && (p.byte(n) == '<' || p.byte(n) == '>' || p.byte(n) == '=') { n += 1 }
+        let want = p[n..].trim()
+        // A range that can't be read counts as a match: better a needless look than a missed hole.
+        if !is_version(want) { continue }
+        let c = compare_versions(version, want)
+        let ok = match p[..n].clone() {
+            "<" => c < 0,
+            "<=" => c <= 0,
+            ">" => c > 0,
+            ">=" => c >= 0,
+            _ => c == 0,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The advisories that apply to `version`.
+pub fn read_advisories(json: str, version: str) -> Vec<Vulnerability> fails { Error } {
+    let list = std.json.decode<Vec<GitAdvisory>>(json) catch { std.json.Bad { .. } => fail outside("GitHub's list of advisories couldn't be read.") }
+    let out: Vec<Vulnerability> = []
+    for a in list {
+        if a.withdrawn_at.is_some() { continue }
+        let hit = false
+        let fixed: Vec<str> = []
+        for v in a.vulnerabilities {
+            if !in_range(version, v.vulnerable_version_range ?? "") { continue }
+            hit = true
+            for f in (v.patched_versions ?? "").split(",") {
+                let name = f.replace(">=", "").replace("=", "").trim()
+                if is_version(name) && !fixed.contains(name) { fixed.push(name.clone()) }
+            }
+        }
+        if hit { out.push(Vulnerability { id: a.ghsa_id.clone(), severity: a.severity.clone() ?? "unknown", summary: shorten(a.summary, 300), fixed_in: fixed }) }
+    }
+    out
+}
+
+pub fn repo_releases(repo: str) -> Vec<Release> needs { Web, std.sys.Clock } fails { Error } {
+    let name = check_repo(repo)?
+    match get_json("https://api.github.com/repos/$name/releases?per_page=30", "the releases of $name")? {
+        .Some(json) => read_releases(json, std.sys.Clock.wall())?,
+        .None => fail Error.NotFound { message: "There is no public repository $name on GitHub." },
+    }
+}
+
+pub fn repo_advisories(repo: str, version: str) -> Vec<Vulnerability> needs { Web } fails { Error } {
+    let name = check_repo(repo)?
+    match get_json("https://api.github.com/repos/$name/security-advisories?per_page=100&state=published", "the advisories of $name")? {
+        .Some(json) => read_advisories(json, version)?,
+        .None => [],
+    }
+}

@@ -1,0 +1,219 @@
+/// Command line.
+namespace maint
+
+pub const VERSION: str = "0.1.0"
+priv const DEFAULT_MODEL_URL: str = "http://127.0.0.1:8989/v1"
+priv const DEFAULT_MODEL: str = "Qwen4-35B-A3B-8bit"
+priv const USAGE: str = """
+    maint: finds what your projects need and files tickets for it
+
+    Usage:
+      maint project add NAME --folder DIR --team KEY
+                                    watch a project; its tickets go to that team
+      maint project list            show the projects
+      maint scan NAME               look at a project, file tickets and send alerts
+        --dry-run                   only show what would be decided; NAME may also be a folder
+        --only SUBJECT              look at one thing
+      maint instructions NAME       show how maint understands a project's MAINT.md
+      maint alerts                  send alerts that are waiting, and again those nobody acknowledged
+      maint alerts test             send a test alert to your phone, even at night
+
+    Environment:
+      MAINT_DB          database file (default: ~/.maint/maint.db)
+      MAINT_MODEL_URL   where the model is (default: http://127.0.0.1:8989/v1)
+      MAINT_MODEL       which model to use (default: Qwen4-35B-A3B-8bit)
+      MAINT_PTRACK_URL  ptrack's address, such as https://ptrack.example.com. Without it, tickets
+                        go to Linear.
+      MAINT_SECRETS     folder with one file per key; without it, keys come from the Mac's keychain
+      MAINT_TRACE       set it to show what the model looks at
+
+    Keys: omlx, ptrack or linear, pushover-token, pushover-user
+    """
+
+@derive(Eq, Show)
+pub struct Options {
+    pub command: str = "help"
+    /// A project's name, or a folder.
+    pub name: str = ""
+    pub folder: str = ""
+    pub team: str = ""
+    pub dry_run: bool = false
+    pub only: Option<str> = .None
+}
+
+pub fn parse_args(argv: [str]) -> Options fails { Error } {
+    let out = Options {}
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        match arg {
+            "-h" | "--help" | "help" => return Options {},
+            "--version" => return Options { command: "version" },
+            "--dry-run" => out.dry_run = true,
+            "--only" | "--folder" | "--team" => {
+                i += 1
+                if i >= argv.len() { fail invalid("$arg needs a value.") }
+                let value = argv[i].clone()
+                match arg { "--only" => out.only = .Some(value), "--folder" => out.folder = value, _ => out.team = value }
+            }
+            _ => {
+                if arg.starts_with("-") { fail invalid("Unknown argument \"$arg\". Run maint --help.") }
+                words.push(arg)
+            }
+        }
+        i += 1
+    }
+    if words.is_empty() { return out }
+    let known = std.text.join(words, " ")
+    match words[0].clone() {
+        "scan" | "instructions" if words.len() == 2 => { out.command = words[0].clone(); out.name = words[1].clone() }
+        "alerts" if words.len() == 1 => out.command = "alerts",
+        "alerts" if known == "alerts test" => out.command = "alerts test",
+        "project" if known == "project list" => out.command = known.clone(),
+        "project" if words.len() == 3 && words[1] == "add" => {
+            if out.folder.is_empty() || out.team.is_empty() { fail invalid("maint project add needs --folder and --team.") }
+            out.command = "project add"
+            out.name = words[2].clone()
+        }
+        _ => fail invalid("maint doesn't know \"$known\". Run maint --help."),
+    }
+    out
+}
+
+pub fn show_instructions(text: str, read: Instructions) -> str {
+    if text.trim().is_empty() { return "There is no MAINT.md, so everything that is out of date gets a ticket.\n" }
+    let out = "Enforced by code:\n"
+    if read.rules.is_empty() { out.push("  nothing\n") }
+    for r in read.rules {
+        let what: Vec<str> = []
+        if r.never { what.push("leave alone") }
+        if r.max_version is .Some(v) { what.push("never above $v") }
+        if r.min_age_hours is .Some(h) { what.push("only after $h hours") }
+        if r.unless_critical { what.push("unless the version in use has a critical vulnerability") }
+        out.push("  ${r.subject}: ${std.text.join(what, ", ")}\n      \"${squeeze(r.sentence)}\"\n")
+    }
+    if !read.wishes.is_empty() { out.push("\nLooked after because you ask for it:\n") }
+    for w in read.wishes { out.push("  ${w.name}\n      \"${squeeze(w.sentence)}\"\n") }
+    let rest = unenforced(text, read)
+    if !rest.is_empty() { out.push("\nWatched over by the model only:\n") }
+    for r in rest { out.push("  $r\n") }
+    out
+}
+
+pub fn show_run(run: Run) -> str {
+    let out = ""
+    for d in run.decisions {
+        let head = match d.action {
+            .Ticket => "TICKET  ${d.title}",
+            .Wait => "WAIT    ${d.subject}: ${d.hours} hours",
+            .Skip => "SKIP    ${d.subject}",
+            .Ask => "ALERT   ${d.title}",
+        }
+        out.push("$head\n        ${squeeze(d.reason)}\n")
+        if !d.instruction.trim().is_empty() { out.push("        MAINT.md: \"${squeeze(d.instruction)}\"\n") }
+    }
+    if run.decisions.is_empty() { out.push("Nothing to decide.\n") }
+    out.push("\n${run.packages} packages looked at.\n")
+    for p in run.problems { out.push("PROBLEM ${squeeze(p)}\n") }
+    out
+}
+
+priv fn show_done(run: Run) -> str {
+    if run.done.is_empty() { return "" }
+    let out = "\n"
+    for d in run.done { out.push("DONE    ${squeeze(d)}\n") }
+    out
+}
+
+priv fn database_path() -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Env.var_non_empty("MAINT_DB") is .Some(path) { return path }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() { fail invalid("HOME isn't set. Choose a database with MAINT_DB.") }
+    std.sys.Fs.make_dir_all("$home/.maint")?
+    "$home/.maint/maint.db"
+}
+
+/// Shows how `MAINT.md` is understood, or what a scan would decide. Changes nothing.
+priv fn preview(options: Options, folder: str, trace: bool) -> u8 needs { Model, Web, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let at = Checkout { trace, ..open_checkout(folder)? }
+    let text = read_maint_file(at)?
+    let read = read_instructions(text)?
+    if options.command == "instructions" { std.sys.Stdio.write_out(show_instructions(text, read))?; return 0 }
+    let run = scan(at, text, read, options.only)
+    std.sys.Stdio.write_out(show_run(run))?
+    if run.problems.is_empty() { 0 } else { 2 }
+}
+
+priv fn work(options: Options) -> u8 needs { sql.Db, Secrets, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Error, std.sys.IoError } {
+    migrate()?
+    match options.command {
+        "project add" => {
+            let at = open_checkout(options.folder)?
+            add_project(options.name, at.root, options.team)?
+            std.sys.Stdio.write_out("Watching ${options.name} in ${at.root}. Its tickets go to ${options.team}.\n")?
+            return 0
+        }
+        "project list" => {
+            for p in list_projects()? { std.sys.Stdio.write_out("${p.name}  ${p.folder}  ${p.team}\n")? }
+            return 0
+        }
+        _ => (),
+    }
+    let trace = std.sys.Env.var_non_empty("MAINT_TRACE").is_some()
+    let model = std.sys.Env.var_non_empty("MAINT_MODEL") ?? DEFAULT_MODEL.clone()
+    let model_url = std.sys.Env.var_non_empty("MAINT_MODEL_URL") ?? DEFAULT_MODEL_URL.clone()
+    let run = Run {}
+    if options.command == "scan" || options.command == "instructions" {
+        let omlx = Secrets.read("omlx")?
+        if options.dry_run || options.command == "instructions" {
+            let folder = if std.sys.Fs.exists("${options.name}/.")? { options.name.clone() } else { find_project(options.name)?.folder }
+            return provide { Web.Curl, Model.OpenAi(model_url, model, omlx) } { preview(options, folder, trace)? }
+        }
+        let project = find_project(options.name)?
+        let at = Checkout { trace, ..open_checkout(project.folder)? }
+        let ptrack = std.sys.Env.var_non_empty("MAINT_PTRACK_URL")
+        let url = "https://api.linear.app/graphql"
+        if ptrack is .Some(base) { url = "$base/graphql" }
+        let key = Secrets.read(if ptrack.is_some() { "ptrack" } else { "linear" })?
+        run = provide { Web.Curl, Model.OpenAi(model_url, model, omlx), Tracker.Linear(url, key, project.team) } { maintain(project, at, model, options.only)? }
+    }
+    provide { Web.Curl, Notifier.Pushover(Secrets.read("pushover-token")?, Secrets.read("pushover-user")?) } {
+        if options.command == "alerts test" {
+            let _ = Notifier.alert("maint: test", "This is what a critical alert looks like. It repeats every 5 minutes until you acknowledge it.", "")?
+            run.done.push("sent a test alert")
+        } else {
+            deliver_alerts("", mut run)?
+        }
+    }
+    let text = if options.command == "scan" { show_run(run) } else { "" }
+    if options.command != "scan" { for p in run.problems { text.push("PROBLEM ${squeeze(p)}\n") } }
+    text.push(show_done(run))
+    std.sys.Stdio.write_out(if text.is_empty() { "Nothing is waiting.\n" } else { text })?
+    if run.problems.is_empty() { 0 } else { 2 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let options = parse_args(std.os.args())?
+            match options.command {
+                "help" => { std.sys.Stdio.write_out(USAGE)?; 0 }
+                "version" => { std.sys.Stdio.write_out("maint $VERSION\n")?; 0 }
+                _ => {
+                    let path = database_path()?
+                    provide { sql.sqlite.Open(path, .{}) } {
+                        match std.sys.Env.var_non_empty("MAINT_SECRETS") {
+                            .Some(folder) => provide { Secrets.Files(folder) } { work(options)? },
+                            .None => provide { Secrets.Keychain } { work(options)? },
+                        }
+                    }
+                }
+            }
+        } catch {
+            Error.Invalid { message } | Error.NotFound { message } | Error.Outside { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("maint: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("maint: ${std.text.show(kind)} $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("maint: the database couldn't be opened. Check that it is writable."); 1 }
+        }
+    }
+}

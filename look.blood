@@ -1,0 +1,107 @@
+/// What the model may use to look further. Everything here only reads.
+namespace maint
+
+/// A checkout that is being looked at.
+pub struct Checkout {
+    pub root: str
+    pub files: Vec<str>
+    /// Show what the model looks at, for working on maint.
+    pub trace: bool = false
+}
+
+priv const MAX_FILE: u64 = 20_000
+
+priv fn look_tools() -> str {
+    let tools: Vec<str> = [
+        tool("list_files", "List the project's files whose path contains a text.", [("contains", "Part of a path. Empty lists all.")]),
+        tool("read_file", "Read one of the project's files.", [("path", "A path from list_files.")]),
+        tool("search", "Find a text in the project's files.", [("text", "The exact text.")]),
+        tool("package_versions", "List the published versions of a package that aren't older than a given one, with their ages.", [("ecosystem", "npm, PyPI, crates.io, Go, Maven, RubyGems or NuGet."), ("name", "The package."), ("from", "The oldest version to list.")]),
+        tool("support_dates", "Tell which release lines of a language, operating system, database or other well-known product still get updates, from endoflife.date.", [("product", "Its plain name, such as nodejs or debian.")]),
+        tool("repo_releases", "List the latest releases of a GitHub repository, with their ages and notes.", [("repo", "owner/name")]),
+        tool("repo_advisories", "List the published security advisories of a GitHub repository that apply to one version.", [("repo", "owner/name"), ("version", "The version in use.")]),
+    ]
+    std.text.join(tools, ",")
+}
+
+@derive(std.Json)
+priv struct LookArgs {
+    contains: str = ""
+    path: str = ""
+    text: str = ""
+    ecosystem: str = ""
+    name: str = ""
+    r#from: str = ""
+    repo: str = ""
+    version: str = ""
+    product: str = ""
+}
+
+/// Runs one tool. A failure is an answer too, so that the model can try something else.
+priv fn look(at: Checkout, call: ToolCall) -> str needs { Web, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let a = std.json.decode<LookArgs>(call.arguments) ?? LookArgs {}
+    try {
+        match call.name {
+            "list_files" => matching_files(at, a.contains),
+            "read_file" => read_project_file(at, a.path)?,
+            "search" => search_files(at, a.text)?,
+            "package_versions" => std.json.encode(newest(package_versions(a.ecosystem, a.name, a.r#from)?, 40)),
+            "support_dates" => support_dates(a.product)?,
+            "repo_releases" => std.json.encode(repo_releases(a.repo)?),
+            "repo_advisories" => std.json.encode(repo_advisories(a.repo, a.version)?),
+            _ => "There is no tool named ${call.name}.",
+        }
+    } catch { e => "That didn't work: ${e.message()}" }
+}
+
+priv fn newest(list: Vec<Release>, most: u64) -> Vec<Release> {
+    if list.len() <= most { list.clone() } else { list.slice(list.len() - most, list.len()) }
+}
+
+/// How often the model may look something up before it has to make up its mind.
+priv const MAX_LOOKS: u64 = 8
+
+priv fn matching_files(at: Checkout, part: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for f in at.files {
+        if !f.contains(part) { continue }
+        n += 1
+        if n <= 200 { out.push(f); out.push("\n") }
+    }
+    if n == 0 { return "No file matches." }
+    if n > 200 { out.push("... and ${n - 200} more\n") }
+    out
+}
+
+/// Reads a file that belongs to the project. A link that leads out of it, or a file that usually
+/// holds secrets, is refused: what the model reads can end up in a ticket.
+pub fn read_project_file(at: Checkout, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !at.files.contains(path) { fail Error.NotFound { message: "The project has no file $path." } }
+    if base_name(path).starts_with(".env") { fail invalid("$path may hold secrets, so it can't be read.") }
+    let text = try {
+        let real = std.sys.Fs.resolve("${at.root}/$path")?
+        if !real.starts_with("${std.sys.Fs.resolve(at.root)?}/") { fail invalid("$path leads out of the project.") }
+        std.sys.Fs.read_text(real)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail outside("$path couldn't be read: ${std.text.show(kind)}")
+        std.Malformed { .. } => fail invalid("$path isn't text.")
+        _ => ?
+    }
+    if text.len() <= MAX_FILE { return text }
+    "${text[..text.floor_char_boundary(MAX_FILE)]}\n... (${text.len() - MAX_FILE} more bytes)"
+}
+
+priv fn search_files(at: Checkout, text: str) -> str needs { std.sys.Process } fails { Error } {
+    if text.trim().is_empty() { fail invalid("Search for something.") }
+    let cmd = std.sys.command("git")
+    for a in ["-C", at.root.clone(), "grep", "-n", "-I", "-F", "--max-count", "5", "-e", text.clone(), "--", ".", ":!*.env*"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail outside("Couldn't run git: ${std.text.show(kind)}") }
+    if out.stdout.is_empty() { return "Nothing found." }
+    shorten(out.stdout, 6000)
+}
+
+priv fn trace(at: Checkout, call: ToolCall, found: str) needs { std.sys.Stdio } {
+    if at.trace { std.sys.Stdio.eprintln("    ${call.name} ${squeeze(call.arguments)} -> ${shorten(squeeze(found), 160)}") }
+}

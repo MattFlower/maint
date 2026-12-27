@@ -1,0 +1,93 @@
+/// Everything maint sends over the network goes through `Web`, so tests can answer instead.
+namespace maint
+
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    /// Complete header lines. They may hold keys.
+    pub headers: Vec<str> = []
+    pub body: Option<str> = .None
+    pub seconds: u64 = 30
+    /// Go where a redirect points. Never set this with a key in `headers`.
+    pub follow: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Reply { pub status: u64, pub body: str }
+
+pub shareable service Web {
+    /// Fails only when there was no answer at all. An answer such as 404 is a `Reply`.
+    fn send(r: Request) -> Reply fails { Error }
+}
+
+/// Uses `curl`, because Blood's own TLS is not audited yet. Everything goes in on stdin, so keys
+/// never show up in the process list.
+pub layer Web.Curl: Web needs { std.sys.Process } {
+    fn send(r: Request) -> Reply fails { Error } {
+        let cmd = std.sys.command("curl")
+        for a in ["-q", "--silent", "--show-error", "--globoff", "--proto", "=http,https", "--max-time", "${r.seconds}", "--write-out", "\n%{http_code}", "--config", "-"] {
+            std.sys.arg(mut cmd, a)
+        }
+        if r.follow { for a in ["--location", "--max-redirs", "3", "--proto-redir", "=https"] { std.sys.arg(mut cmd, a) } }
+        std.sys.timeout(mut cmd, (r.seconds + 5) * 1_000_000_000)
+        let config = "url = \"${curl_quote(r.url)}\"\nrequest = \"${curl_quote(r.method)}\"\nuser-agent = \"maint\"\n"
+        for h in r.headers { config.push("header = \"${curl_quote(h)}\"\n") }
+        if r.body is .Some(text) { config.push("data-raw = \"${curl_quote(text)}\"\n") }
+        let out = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            // If curl exits early this write fails, and its stderr explains why.
+            let _ = (try child.write_all(config)).ok()
+            std.sys.PipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail outside("Couldn't run curl, which maint needs: ${std.text.show(kind)}")
+        }
+        let cut = last_line(out.stdout)
+        let status = std.num.parse_u64(out.stdout[cut..].trim()) ?? 0
+        if status == 0 { fail outside("No answer from ${host_of(r.url)}. ${out.stderr.trim()}") }
+        Reply { status, body: out.stdout[..std.num.max(cut, 1) - 1].clone() }
+    }
+}
+
+priv fn curl_quote(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+/// Where the last line of `text` starts.
+priv fn last_line(text: str) -> u64 {
+    let i = text.len()
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// The part of an address that is safe to show in a message.
+priv fn host_of(url: str) -> str {
+    let start = (url.find("://") ?? 0) + 3
+    if start >= url.len() { return url.clone() }
+    let rest = url[start..].clone()
+    rest[..rest.find("/") ?? rest.len()].clone()
+}
+
+/// Escapes everything that has a meaning in an address.
+priv fn url_part(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_digit(c) || is_letter(c) || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c / 16).to_u64()))
+            out.push_byte(hex.byte((c % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Gets a JSON document, or nothing when there is none at that address.
+priv fn get_json(url: str, what: str) -> Option<str> needs { Web } fails { Error } {
+    let r = Web.send(Request { url: url.clone(), headers: ["Accept: application/json"], follow: true })?
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail outside("${host_of(url)} answered ${r.status} when asked for $what.") }
+    .Some(r.body)
+}

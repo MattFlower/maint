@@ -1,0 +1,46 @@
+/// Interrupts the owner. Only code decides when, and nothing gets through at night.
+namespace maint
+
+@derive(Copy, Eq, Show)
+pub enum Receipt { Waiting, Acknowledged, Expired }
+
+pub service Notifier {
+    /// Sends an alert that repeats until someone acknowledges it, and returns its receipt.
+    fn alert(title: str, message: str, link: str) -> str fails { Error }
+    fn check(receipt: str) -> Receipt fails { Error }
+}
+
+@derive(std.Json)
+priv struct PushReply { status: i64 = 0, receipt: str = "", acknowledged: i64 = 0, expired: i64 = 0, errors: Vec<str> = [] }
+
+pub layer Notifier.Pushover(token: str, user: str): Notifier needs { Web } {
+    fn alert(title: str, message: str, link: str) -> str fails { Error } {
+        // Every 5 minutes for 3 hours, which is as long as Pushover allows.
+        let body = "{\"token\":${std.json.encode(token)},\"user\":${std.json.encode(user)},\"title\":${std.json.encode(shorten(title, 240))},\"message\":${std.json.encode(shorten(message, 1000))},\"priority\":2,\"retry\":300,\"expire\":10800"
+        if !link.is_empty() { body.push(",\"url\":${std.json.encode(link)}") }
+        body.push("}")
+        let r = push_reply(Web.send(Request { url: "https://api.pushover.net/1/messages.json", method: "POST", headers: ["Content-Type: application/json"], body: .Some(body) })?)?
+        if r.receipt.is_empty() { fail outside("Pushover sent no receipt.") }
+        r.receipt.clone()
+    }
+
+    fn check(receipt: str) -> Receipt fails { Error } {
+        let r = push_reply(Web.send(Request { url: "https://api.pushover.net/1/receipts/${url_part(receipt)}.json?token=${url_part(token)}" })?)?
+        if r.acknowledged == 1 { .Acknowledged } else if r.expired == 1 { .Expired } else { .Waiting }
+    }
+}
+
+priv fn push_reply(r: Reply) -> PushReply fails { Error } {
+    let p = std.json.decode<PushReply>(r.body) catch { std.json.Bad { .. } => fail outside("Pushover answered ${r.status}.") }
+    if p.status != 1 { fail outside("Pushover refused: ${std.text.join(p.errors, ", ")}") }
+    p
+}
+
+priv const NIGHT_FROM: i64 = 22
+priv const NIGHT_TO: i64 = 8
+
+/// Whether it is night, for a clock that is `offset` seconds ahead of UTC.
+pub fn is_night(t: std.time.Timestamp, offset: i64) -> bool {
+    let hour = std.time.at_offset(t, offset).time.hour.to_i64()
+    hour >= NIGHT_FROM || hour < NIGHT_TO
+}

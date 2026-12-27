@@ -1,0 +1,105 @@
+/// Talks to a language model through the API that OpenAI made common and oMLX also speaks.
+namespace maint
+
+@derive(Eq, Show)
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: str }
+@derive(Eq, Show)
+pub struct Answer { pub text: str, pub calls: Vec<ToolCall> }
+
+pub shareable service Model {
+    /// `messages` are JSON objects, and `tools` is a JSON array.
+    fn chat(messages: [str], tools: str) -> Answer fails { Error }
+}
+
+/// How many times a busy model is asked again, waiting 2 seconds first and then twice as long each
+/// time: about two minutes in all.
+priv const PATIENCE: u64 = 6
+
+/// Whether asking again later may help. oMLX answers 500 when its engine's queue is full.
+priv fn is_busy(status: u64) -> bool { status == 429 || (status >= 500 && status <= 504 && status != 501) }
+
+pub layer Model.OpenAi(url: str, name: str, key: str): Model needs { Web, std.sys.Clock } {
+    fn chat(messages: [str], tools: str) -> Answer fails { Error } {
+        let body = "{\"model\":${std.json.encode(name)},\"temperature\":0.2,\"max_tokens\":6000,\"tool_choice\":\"auto\",\"tools\":$tools,\"messages\":["
+        for i in 0..messages.len() {
+            if i > 0 { body.push(",") }
+            body.push(messages[i])
+        }
+        body.push("]}")
+        let ask = Request {
+            url: "$url/chat/completions",
+            method: "POST",
+            headers: ["Content-Type: application/json", "Authorization: Bearer $key"],
+            body: .Some(body),
+            seconds: 300,
+        }
+        let r = Web.send(ask)?
+        let pause: i64 = 2
+        for _ in 0..PATIENCE {
+            if !is_busy(r.status) { break }
+            std.sys.Clock.sleep(std.time.seconds(pause))
+            pause *= 2
+            r = Web.send(ask)?
+        }
+        if r.status != 200 { fail outside("The model at ${host_of(url)} answered ${r.status}. ${shorten(r.body, 300)}") }
+        read_answer(r.body)?
+    }
+}
+
+@derive(std.Json)
+priv struct ChatFunction { name: str, arguments: str = "{}" }
+@derive(std.Json)
+priv struct ChatCall { id: str = "", function: ChatFunction }
+@derive(std.Json)
+priv struct ChatMessage { content: Option<str> = .None, tool_calls: Option<Vec<ChatCall>> = .None }
+@derive(std.Json)
+priv struct ChatChoice { message: ChatMessage }
+@derive(std.Json)
+priv struct ChatReply { choices: Vec<ChatChoice> }
+
+pub fn read_answer(json: str) -> Answer fails { Error } {
+    let reply = std.json.decode<ChatReply>(json) catch { std.json.Bad { .. } => fail outside("The model's answer couldn't be read.") }
+    if reply.choices.is_empty() { fail outside("The model sent an empty answer.") }
+    let m = reply.choices[0].message.clone()
+    let calls: Vec<ToolCall> = []
+    for c in m.tool_calls ?? [] { calls.push(ToolCall { id: c.id.clone(), name: c.function.name.clone(), arguments: c.function.arguments.clone() }) }
+    Answer { text: m.content ?? "", calls }
+}
+
+priv fn said(role: str, text: str) -> str { "{\"role\":\"$role\",\"content\":${std.json.encode(text)}}" }
+
+priv fn called(answer: Answer) -> str {
+    let out = "{\"role\":\"assistant\",\"content\":${std.json.encode(answer.text)},\"tool_calls\":["
+    for i in 0..answer.calls.len() {
+        let c = answer.calls[i].clone()
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":${std.json.encode(c.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(c.name)},\"arguments\":${std.json.encode(c.arguments)}}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn returned(call: ToolCall, text: str) -> str {
+    "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(call.id)},\"content\":${std.json.encode(text)}}"
+}
+
+/// A tool whose parameters are `name: what it is` pairs. A name that ends in `?` may be left out.
+priv fn tool(name: str, about: str, params: [(str, str)]) -> str {
+    let fields = ""
+    let needed = ""
+    for p in params {
+        let optional = p.0.ends_with("?")
+        let key = p.0.replace("?", "")
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("${std.json.encode(key)}:{\"type\":\"string\",\"description\":${std.json.encode(p.1)}}")
+        if !optional {
+            if !needed.is_empty() { needed.push(",") }
+            needed.push(std.json.encode(key))
+        }
+    }
+    raw_tool(name, about, "{\"type\":\"object\",\"properties\":{$fields},\"required\":[$needed],\"additionalProperties\":false}")
+}
+
+priv fn raw_tool(name: str, about: str, schema: str) -> str {
+    "{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(about)},\"parameters\":$schema}}"
+}

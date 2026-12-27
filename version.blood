@@ -1,0 +1,73 @@
+/// Compares version numbers. Every ecosystem has its own rules; this follows what they share:
+/// numbers from left to right, then a pre-release comes before its release.
+namespace maint
+
+@derive(Eq, Show)
+priv struct Version {
+    numbers: Vec<u64>
+    /// -1 for a pre-release, 0 for a release, 1 for a fix published after it.
+    stage: i64
+    word: str
+    /// Numbers after the word, such as the 2 in `rc.2`.
+    after: Vec<u64>
+}
+
+priv const EARLY: [str; 19] = ["alpha", "a", "beta", "b", "rc", "c", "cr", "dev", "pre", "preview", "canary", "next", "snapshot", "nightly", "m", "milestone", "experimental", "insiders", "ea"]
+priv const LATE: [str; 4] = ["post", "patch", "p", "sp"]
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn parse_version(text: str) -> Version {
+    let raw = std.text.ascii_lower_str(text.trim())
+    // What follows a plus is about the build and doesn't count.
+    let end = raw.find("+") ?? raw.len()
+    let out = Version { numbers: [], stage: 0, word: "", after: [] }
+    let i: u64 = 0
+    while i < end {
+        let start = i
+        if is_digit(raw.byte(i)) {
+            while i < end && is_digit(raw.byte(i)) { i += 1 }
+            let n = std.num.parse_u64(raw[start..i].clone()) ?? std.u64.MAX
+            if out.word.is_empty() { out.numbers.push(n) } else { out.after.push(n) }
+        } else if is_letter(raw.byte(i)) {
+            while i < end && is_letter(raw.byte(i)) { i += 1 }
+            let word = raw[start..i].clone()
+            // The v in v1.2.3, and words such as jre or final, say nothing about the order.
+            if out.word.is_empty() {
+                for w in EARLY { if w == word { out.stage = -1; out.word = word.clone() } }
+                for w in LATE { if w == word { out.stage = 1; out.word = word.clone() } }
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn compare_numbers(a: [u64], b: [u64]) -> i64 {
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 }
+        let y = if i < b.len() { b[i] } else { 0 }
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    0
+}
+
+/// Negative when `a` is older than `b`, positive when it is newer, and 0 when they are the same.
+pub fn compare_versions(a: str, b: str) -> i64 {
+    let x = parse_version(a)
+    let y = parse_version(b)
+    let main = compare_numbers(x.numbers, y.numbers)
+    if main != 0 { return main }
+    if x.stage != y.stage { return if x.stage < y.stage { -1 } else { 1 } }
+    if x.word != y.word { return if x.word < y.word { -1 } else { 1 } }
+    compare_numbers(x.after, y.after)
+}
+
+pub fn is_prerelease(version: str) -> bool { parse_version(version).stage < 0 }
+
+/// A version maint can compare: it has a number in it.
+pub fn is_version(text: str) -> bool { !parse_version(text).numbers.is_empty() }

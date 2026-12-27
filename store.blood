@@ -1,0 +1,167 @@
+/// What maint remembers: projects, what it decided, which tickets it filed and whom it alerted.
+namespace maint
+
+priv const SCHEMA_V1: str = r#"
+CREATE TABLE projects(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    folder TEXT NOT NULL,
+    team TEXT NOT NULL
+);
+CREATE TABLE readings(project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL, instructions TEXT NOT NULL);
+CREATE TABLE decisions(
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    facts TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    due_at INTEGER,
+    PRIMARY KEY(project_id, subject)
+);
+CREATE TABLE tickets(
+    uid TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    target TEXT NOT NULL,
+    holes TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    identifier TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    made_at INTEGER NOT NULL
+);
+CREATE INDEX tickets_subject ON tickets(project_id, subject);
+CREATE TABLE alerts(
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    state TEXT NOT NULL,
+    receipt TEXT NOT NULL DEFAULT '',
+    made_at INTEGER NOT NULL,
+    UNIQUE(project_id, subject, cause)
+);
+"#
+
+pub fn migrate() needs { sql.Db } fails { Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
+}
+
+priv fn storage(e: sql.Error) -> Error { Error.Storage { message: "Database error: ${std.text.show(e)}" } }
+priv fn run_sql(q: sql.Query) needs { sql.Db } fails { Error } { let _ = q.exec() catch { e => fail storage(e) } }
+
+/// Seconds since 1970.
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+@derive(sql.Row, Eq, Show)
+pub struct Project { pub id: i64, pub name: str, pub folder: str, pub team: str }
+
+pub fn add_project(name: str, folder: str, team: str) needs { sql.Db } fails { Error } {
+    if name.trim().is_empty() || team.trim().is_empty() { fail invalid("A project needs a name and a team.") }
+    let who = name.trim()
+    let key = team.trim()
+    run_sql(sql"INSERT INTO projects(name, folder, team) VALUES($who, $folder, $key) ON CONFLICT(name) DO UPDATE SET folder = excluded.folder, team = excluded.team")?
+}
+
+pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { Error } {
+    sql"SELECT id, name, folder, team FROM projects ORDER BY name".query_as<Project>() catch { e => fail storage(e) }
+}
+
+pub fn find_project(name: str) -> Project needs { sql.Db } fails { Error } {
+    let found = sql"SELECT id, name, folder, team FROM projects WHERE name = $name".query_opt<Project>() catch { e => fail storage(e) }
+    let .Some(p) = found else { fail Error.NotFound { message: "There is no project $name. Add it with: maint project add $name --folder DIR --team KEY" } }
+    p
+}
+
+@derive(sql.Row)
+priv struct ReadingRow { fingerprint: str, instructions: str }
+
+/// What the model made of `MAINT.md`, kept until the file or the model changes.
+pub fn cached_instructions(project: i64, fingerprint: str) -> Option<Instructions> needs { sql.Db } fails { Error } {
+    let row = sql"SELECT fingerprint, instructions FROM readings WHERE project_id = $project".query_opt<ReadingRow>() catch { e => fail storage(e) }
+    let .Some(r) = row else { return .None }
+    if r.fingerprint != fingerprint { return .None }
+    (try std.json.decode<Instructions>(r.instructions)).ok()
+}
+
+pub fn keep_instructions(project: i64, fingerprint: str, read: Instructions) needs { sql.Db } fails { Error } {
+    let json = std.json.encode(read)
+    run_sql(sql"INSERT INTO readings(project_id, fingerprint, instructions) VALUES($project, $fingerprint, $json) ON CONFLICT(project_id) DO UPDATE SET fingerprint = excluded.fingerprint, instructions = excluded.instructions")?
+}
+
+/// Whether a subject was already decided with the same facts, and the time for another look
+/// hasn't come.
+pub fn is_settled(project: i64, subject: str, facts: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = now_seconds()
+    let n = sql"SELECT count(*) FROM decisions WHERE project_id = $project AND subject = $subject AND facts = $facts AND (due_at IS NULL OR due_at > $now)".scalar<i64>() catch { e => fail storage(e) }
+    n > 0
+}
+
+/// `again` is after how many hours to look again even though nothing changed.
+pub fn keep_decision(project: i64, subject: str, facts: str, d: Decision, again: Option<i64>) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = now_seconds()
+    let action = std.text.show(d.action)
+    let due: Option<i64> = .None
+    if d.action == .Wait { due = .Some(now + d.hours * 3600) } else if again is .Some(hours) { due = .Some(now + hours * 3600) }
+    run_sql(sql"INSERT INTO decisions(project_id, subject, facts, action, reason, instruction, made_at, due_at) VALUES($project, $subject, $facts, $action, ${d.reason}, ${d.instruction}, $now, $due) ON CONFLICT(project_id, subject) DO UPDATE SET facts = excluded.facts, action = excluded.action, reason = excluded.reason, instruction = excluded.instruction, made_at = excluded.made_at, due_at = excluded.due_at")?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct TicketRow { pub uid: str, pub subject: str, pub target: str, pub holes: str, pub title: str, pub body: str, pub priority: i64, pub identifier: str, pub url: str }
+
+pub fn last_ticket(project: i64, subject: str) -> Option<TicketRow> needs { sql.Db } fails { Error } {
+    sql"SELECT uid, subject, target, holes, title, body, priority, identifier, url FROM tickets WHERE project_id = $project AND subject = $subject ORDER BY made_at DESC, rowid DESC LIMIT 1".query_opt<TicketRow>() catch { e => fail storage(e) }
+}
+
+/// Tickets that were decided but, as far as maint knows, never reached the tracker.
+pub fn unsent_tickets(project: i64) -> Vec<TicketRow> needs { sql.Db } fails { Error } {
+    sql"SELECT uid, subject, target, holes, title, body, priority, identifier, url FROM tickets WHERE project_id = $project AND identifier = '' ORDER BY made_at, rowid".query_as<TicketRow>() catch { e => fail storage(e) }
+}
+
+pub fn keep_ticket(project: i64, t: TicketRow) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = now_seconds()
+    run_sql(sql"INSERT INTO tickets(uid, project_id, subject, target, holes, title, body, priority, made_at) VALUES(${t.uid}, $project, ${t.subject}, ${t.target}, ${t.holes}, ${t.title}, ${t.body}, ${t.priority}, $now)")?
+}
+
+pub fn mark_filed(uid: str, filed: Filed) needs { sql.Db } fails { Error } {
+    run_sql(sql"UPDATE tickets SET identifier = ${filed.identifier}, url = ${filed.url} WHERE uid = $uid")?
+}
+
+pub fn retarget_ticket(uid: str, target: str, holes: str) needs { sql.Db } fails { Error } {
+    run_sql(sql"UPDATE tickets SET target = $target, holes = $holes WHERE uid = $uid")?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct AlertRow { pub id: i64, pub subject: str, pub title: str, pub message: str, pub state: str, pub receipt: str }
+
+/// Raises an alert unless the same one was raised before. It is only sent later.
+pub fn raise_alert(project: i64, subject: str, cause: str, title: str, message: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = now_seconds()
+    run_sql(sql"INSERT INTO alerts(project_id, subject, cause, title, message, state, made_at) VALUES($project, $subject, $cause, $title, $message, 'held', $now) ON CONFLICT(project_id, subject, cause) DO NOTHING")?
+}
+
+/// Forgets alerts about a subject that no longer has the problem, sent or not.
+pub fn drop_alerts(project: i64, subject: str) needs { sql.Db } fails { Error } {
+    run_sql(sql"DELETE FROM alerts WHERE project_id = $project AND subject = $subject")?
+}
+
+pub fn open_alerts() -> Vec<AlertRow> needs { sql.Db } fails { Error } {
+    sql"SELECT id, subject, title, message, state, receipt FROM alerts WHERE state IN ('held', 'sent') ORDER BY id".query_as<AlertRow>() catch { e => fail storage(e) }
+}
+
+pub fn set_alert(id: i64, state: str, receipt: str) needs { sql.Db } fails { Error } {
+    run_sql(sql"UPDATE alerts SET state = $state, receipt = $receipt WHERE id = $id")?
+}
+
+/// The subjects that a project has alerts about.
+pub fn project_alerts(project: i64) -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"SELECT id, subject, title, message, state, receipt FROM alerts WHERE project_id = $project".query_as<AlertRow>() catch { e => fail storage(e) }
+    let out: Vec<str> = []
+    for r in rows { if !out.contains(r.subject) { out.push(r.subject.clone()) } }
+    out
+}

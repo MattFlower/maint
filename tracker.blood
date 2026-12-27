@@ -1,0 +1,104 @@
+/// Files tickets. Linear and ptrack speak the same API, so one layer serves both. A tracker with
+/// an API of its own needs another layer of `Tracker` and nothing else.
+namespace maint
+
+pub struct Ticket {
+    /// Chosen before sending, so that sending twice can't make two tickets.
+    pub id: str
+    pub title: str
+    pub body: str
+    /// 1 is urgent, 2 high, 3 medium and 4 low.
+    pub priority: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TicketState { Open, Done, Canceled, Missing }
+
+@derive(Eq, Show)
+pub struct Filed { pub identifier: str, pub url: str, pub state: TicketState }
+
+pub service Tracker {
+    /// Files a ticket. Filing the same one again returns the first.
+    fn create(t: Ticket) -> Filed fails { Error }
+    fn find(id: str) -> Filed fails { Error }
+    fn comment(id: str, body: str) fails { Error }
+}
+
+pub layer Tracker.Linear(url: str, key: str, team: str): Tracker needs { Web } {
+    fn create(t: Ticket) -> Filed fails { Error } {
+        let team_id = find_team(url, key, team)?
+        let input = "{\"id\":${std.json.encode(t.id)},\"teamId\":${std.json.encode(team_id)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.body)},\"priority\":${t.priority}}"
+        let sent = try graphql(url, key, "mutation($$input: IssueCreateInput!) { issueCreate(input: $$input) { success } }", "{\"input\":$input}")
+        // Whatever happened, whether the ticket exists now is what counts.
+        let made = find_issue(url, key, t.id)?
+        if made.state != .Missing { return made }
+        match sent {
+            .Err(e) => fail e.clone(),
+            .Ok(_) => fail outside("${host_of(url)} accepted a ticket but doesn't have it."),
+        }
+    }
+
+    fn find(id: str) -> Filed fails { Error } { find_issue(url, key, id)? }
+
+    fn comment(id: str, body: str) fails { Error } {
+        let input = "{\"issueId\":${std.json.encode(id)},\"body\":${std.json.encode(body)}}"
+        let _ = graphql(url, key, "mutation($$input: CommentCreateInput!) { commentCreate(input: $$input) { success } }", "{\"input\":$input}")?
+    }
+}
+
+@derive(std.Json)
+priv struct GraphError { message: str = "" }
+@derive(std.Json)
+priv struct GraphReply<T: Discard> { data: Option<T> = .None, errors: Vec<GraphError> = [] }
+@derive(std.Json)
+priv struct TeamNode { id: str, key: str }
+@derive(std.Json)
+priv struct TeamNodes { nodes: Vec<TeamNode> = [] }
+@derive(std.Json)
+priv struct TeamData { teams: TeamNodes }
+@derive(std.Json)
+priv struct StateNode { kind: str }
+@derive(std.Json)
+priv struct IssueNode { identifier: str, url: str, state: StateNode }
+@derive(std.Json)
+priv struct IssueData { issue: Option<IssueNode> = .None }
+@derive(std.Json)
+priv struct AnyErrors { errors: Vec<GraphError> = [] }
+
+/// Sends one request and returns the whole reply, once it holds no errors.
+priv fn graphql(url: str, key: str, query: str, variables: str) -> str needs { Web } fails { Error } {
+    let r = Web.send(Request {
+        url: url.clone(),
+        method: "POST",
+        headers: ["Content-Type: application/json", "Authorization: $key"],
+        body: .Some("{\"query\":${std.json.encode(query)},\"variables\":$variables}"),
+    })?
+    let problems = (std.json.decode<AnyErrors>(r.body) ?? AnyErrors {}).errors.clone()
+    if !problems.is_empty() { fail outside("${host_of(url)} refused: ${problems[0].message}") }
+    if r.status != 200 { fail outside("${host_of(url)} answered ${r.status}.") }
+    r.body
+}
+
+priv fn find_team(url: str, key: str, team: str) -> str needs { Web } fails { Error } {
+    let json = graphql(url, key, "{ teams(first: 250) { nodes { id key } } }", "{}")?
+    let reply = std.json.decode<GraphReply<TeamData>>(json) catch { std.json.Bad { .. } => fail outside("The list of teams from ${host_of(url)} couldn't be read.") }
+    if reply.data is .Some(d) { for t in d.teams.nodes { if same_name(t.key, team) { return t.id.clone() } } }
+    fail Error.NotFound { message: "${host_of(url)} has no team $team, or the key may not see it." }
+}
+
+priv fn find_issue(url: str, key: str, id: str) -> Filed needs { Web } fails { Error } {
+    let none = Filed { identifier: "", url: "", state: .Missing }
+    let json = graphql(url, key, "query($$id: String!) { issue(id: $$id) { identifier url state { kind: type } } }", "{\"id\":${std.json.encode(id)}}") catch {
+        Error.Outside { message } if message.contains("not found") || message.contains("Could not find") => return none,
+        _ => ?
+    }
+    let reply = std.json.decode<GraphReply<IssueData>>(json) catch { std.json.Bad { .. } => fail outside("The ticket from ${host_of(url)} couldn't be read.") }
+    let .Some(data) = reply.data else { return none }
+    let .Some(issue) = data.issue else { return none }
+    let state: TicketState = match issue.state.kind {
+        "completed" => .Done,
+        "canceled" | "duplicate" => .Canceled,
+        _ => .Open,
+    }
+    Filed { identifier: issue.identifier.clone(), url: issue.url.clone(), state }
+}

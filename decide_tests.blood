@@ -1,0 +1,149 @@
+/// Tests for deciding, with a model that says what each test tells it to. Most of these models
+/// misbehave, because that is what the code around them is for.
+namespace maint
+
+/// Gives the answers in order. A second look gets `verdict` instead.
+layer Model.Script(answers: Vec<Answer>, verdict: str): Model {
+    fn chat(messages: [str], tools: str) -> Answer fails { Error } {
+        if tools.contains("\"verdict\"") { return Answer { text: "", calls: [ToolCall { id: "v", name: "verdict", arguments: verdict.clone() }] } }
+        let turn = (messages.len() - 2) / 2
+        if turn >= answers.len() { fail outside("The script is over.") }
+        answers[turn].clone()
+    }
+}
+layer Web.Offline: Web { fn send(r: Request) -> Reply fails { Error } { fail outside("offline") } }
+
+priv fn says(name: str, arguments: str) -> Answer { Answer { text: "", calls: [ToolCall { id: "1", name: name.clone(), arguments: arguments.clone() }] } }
+priv fn ticket(target: str) -> Answer { says("file_ticket", "{\"title\":\"Upgrade libfoo to $target\",\"target_version\":\"$target\",\"details\":\"Do it.\",\"reason\":\"Behind.\"}") }
+priv fn nowhere() -> Checkout { Checkout { root: "/nowhere", files: [] } }
+priv const FINE: str = "{\"breaks\":false}"
+priv const CAP_TEXT: str = "Don't upgrade past version 1.2.3 of libfoo."
+priv fn capped() -> Instructions { Instructions { rules: [cap()] } }
+
+test "a ticket above the limit is refused, and the model gets to correct itself" {
+    provide { std.sys.Host, Web.Offline, Model.Script([ticket("1.4.0"), ticket("1.2.3")], FINE) } {
+        let d = decide(nowhere(), CAP_TEXT, capped(), foo("1.2.0"))?
+        assert d.action == .Ticket
+        assert d.target == "1.2.3"
+    }
+}
+
+test "a model that insists on breaking a rule files nothing" {
+    let stubborn: Vec<Answer> = []
+    for _ in 0..16 { stubborn.push(ticket("1.4.0")) }
+    provide { std.sys.Host, Web.Offline, Model.Script(stubborn, FINE) } {
+        let d = decide(nowhere(), CAP_TEXT, capped(), foo("1.2.0"))?
+        assert d.action == .Skip
+        assert !d.by_model
+    }
+}
+
+test "a conflict alerts the owner without asking the model" {
+    provide { std.sys.Host, Web.Offline, Model.Script([], FINE) } {
+        let d = decide(nowhere(), CAP_TEXT, capped(), Subject { vulnerabilities: [critical("1.2.4")], ..foo("1.2.3") })?
+        assert d.action == .Ask
+        assert d.target == "1.2.4"
+        assert d.instruction == CAP_TEXT
+    }
+}
+
+test "versions that don't exist, or aren't newer, are refused" {
+    provide { std.sys.Host, Web.Offline, Model.Script([ticket("9.9.9"), ticket("1.2.0"), ticket("soon"), says("skip", "{\"reason\":\"ok\"}")], FINE) } {
+        assert decide(nowhere(), "", Instructions {}, foo("1.2.0"))?.action == .Skip
+    }
+}
+
+test "code works out how long is left, whatever the model says" {
+    let wait = Rule { subject: "libfoo", min_age_hours: .Some(24), sentence: "Wait a day." }
+    provide { std.sys.Host, Web.Offline, Model.Script([says("wait", "{\"hours\":\"2\",\"reason\":\"r\",\"instruction\":\"Wait a day.\"}")], FINE) } {
+        let d = decide(nowhere(), "Wait a day.", Instructions { rules: [wait] }, foo("1.2.4"))?
+        assert d.action == .Wait
+        assert d.hours == 14
+    }
+}
+
+test "the second look stops what no exact rule covers" {
+    let text = "Leave everything alone in December."
+    let no = "{\"breaks\":true,\"instruction\":\"$text\",\"why\":\"It is December.\"}"
+    provide { std.sys.Host, Web.Offline, Model.Script([ticket("1.4.0"), says("skip", "{\"reason\":\"December\"}")], no) } {
+        assert decide(nowhere(), text, Instructions {}, foo("1.2.0"))?.action == .Skip
+    }
+}
+
+test "rules the model made up are not accepted" {
+    let made_up = "{\"rules\":[{\"subject\":\"libfoo\",\"max_version\":\"1.0\",\"sentence\":\"Never go above 1.0.\"}],\"wishes\":[]}"
+    let right = "{\"rules\":[{\"subject\":\"libfoo\",\"max_version\":\"1.2.3\",\"sentence\":\"Don't upgrade past version 1.2.3 of libfoo.\"}],\"wishes\":[]}"
+    provide { Model.Script([says("record", made_up), says("record", right)], FINE) } {
+        assert read_instructions(CAP_TEXT)?.rules == [Rule { subject: "libfoo", max_version: .Some("1.2.3"), sentence: CAP_TEXT }]
+    }
+}
+
+test "what no rule covers is listed" {
+    assert unenforced("# Title\n\n$CAP_TEXT\n\nPrefer small steps.\n", capped()) == ["Prefer small steps."]
+}
+
+test "the facts mark what is forbidden" {
+    let text = describe(foo("1.2.0"), [cap()])
+    assert text.contains("- 1.2.3 (200 days old)")
+    assert text.contains("- 1.2.4 (90 days old; forbidden:")
+    assert text.contains("- 1.4.0 (10 hours old; forbidden:")
+}
+
+test "the model can't read outside the project or its secrets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("maint")?
+        let dir = t.path().clone()
+        defer { std.r#test.TempDir.close(move t) ?? () }
+        std.sys.write_text("$dir/ok.txt", "fine")?
+        std.sys.write_text("$dir/.env.local", "KEY=1")?
+        std.sys.Fs.symlink("/etc/hosts", "$dir/link")?
+        let at = Checkout { root: dir.clone(), files: ["ok.txt", ".env.local", "link"] }
+        assert read_project_file(at, "ok.txt")? == "fine"
+        for bad in [".env.local", "link", "../x", "/etc/hosts"] { assert (try read_project_file(at, bad)) is .Err(_) }
+    }
+}
+
+test "arguments" {
+    assert parse_args(["scan", "x", "--dry-run", "--only", "zod"])? == Options { command: "scan", name: "x", dry_run: true, only: .Some("zod") }
+    assert parse_args(["project", "add", "x", "--folder", "/x", "--team", "MNT"])? == Options { command: "project add", name: "x", folder: "/x", team: "MNT" }
+    assert parse_args(["alerts", "test"])?.command == "alerts test"
+    assert (try parse_args(["project", "add", "x"])) is .Err(Error.Invalid { .. })
+    assert (try parse_args(["alerts", "now"])) is .Err(Error.Invalid { .. })
+    assert (try parse_args(["scan"])) is .Err(Error.Invalid { .. })
+    assert (try parse_args(["what"])) is .Err(Error.Invalid { .. })
+    assert (try parse_args(["scan", "--nope"])) is .Err(Error.Invalid { .. })
+}
+
+/// A model server that has no room until the test clock reaches `until` seconds.
+layer Web.Full(until: u64): Web needs { std.sys.Clock } {
+    fn send(r: Request) -> Reply fails { Error } {
+        if std.sys.Clock.now() < until * 1000000000 { return Reply { status: 500, body: "busy" } }
+        Reply { status: 200, body: "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}" }
+    }
+}
+
+test "a busy model is asked again, but not forever" {
+    provide { std.sys.Clock.Test } {
+        provide { Web.Full(20), Model.OpenAi("http://m/v1", "m", "k") } { assert Model.chat([said("user", "hi")], "[]")?.text == "hello" }
+        provide { Web.Full(1000), Model.OpenAi("http://m/v1", "m", "k") } { assert (try Model.chat([said("user", "hi")], "[]")) is .Err(Error.Outside { .. }) }
+        assert std.sys.Clock.now() < 300 * 1000000000
+    }
+}
+
+test "a long list of versions keeps the newest" {
+    for n in [3u64, 40, 41, 60, 200] {
+        let all: Vec<Release> = []
+        for i in 0..n { all.push(Release { version: "1.$i" }) }
+        let kept = newest(all, 40)
+        assert kept.len() == std.num.min(all.len(), 40)
+        assert kept[kept.len() - 1].version == "1.${n - 1}"
+    }
+}
+
+test "limits without a value are not accepted" {
+    let text = "Only take patch releases of libfoo."
+    let r = Rule { subject: "libfoo", sentence: text.clone() }
+    assert check_instructions(text, Instructions { rules: [Rule { max_version: .Some(""), ..r.clone() }] }).is_some()
+    assert check_instructions(text, Instructions { rules: [Rule { min_age_hours: .Some(0), ..r.clone() }] }).is_some()
+    assert check_instructions("Stay below React 19.", Instructions { rules: [Rule { subject: "React", max_version: .Some("19"), sentence: "Stay below React 19." }] }) is .None
+}

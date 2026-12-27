@@ -1,0 +1,72 @@
+/// Tests for reading what other programs and services answer.
+namespace maint
+
+priv fn at(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 } }
+
+test "osv-scanner's report becomes subjects with their vulnerabilities" {
+    let list = read_osv("/work/app", OSV_SAMPLE)?
+    assert list.len() == 2
+    assert list[0].name == "idna"
+    assert list[0].installed == "3.10"
+    assert list[0].source == "requirements.txt"
+    assert list[0].vulnerabilities.len() == 1
+    assert list[0].vulnerabilities[0].id == "CVE-2026-45409"
+    assert list[0].vulnerabilities[0].severity == "medium"
+    assert list[0].vulnerabilities[0].fixed_in == ["3.15"]
+    assert list[1].vulnerabilities.len() == 5
+    for v in list[1].vulnerabilities { assert !v.fixed_in.is_empty() }
+}
+
+test "a report that isn't JSON is an error, not an empty project" {
+    assert (try read_osv("/x", "oops")) is .Err(Error.Outside { .. })
+}
+
+test "releases come with their age, oldest first" {
+    let list = read_releases(RELEASES_SAMPLE, at("2026-12-25T18:48:55Z"))?
+    let last = list[list.len() - 1].clone()
+    assert last.version == "v0.0.23"
+    assert last.age_hours == .Some(10)
+    assert list[0].version == "v0.0.19"
+}
+
+test "advisories apply to the versions they name" {
+    assert read_advisories(ADVISORIES_SAMPLE, "0.0.22")?.len() == 7
+    assert read_advisories(ADVISORIES_SAMPLE, "0.0.23")?.is_empty()
+    assert read_advisories(ADVISORIES_SAMPLE, "v0.0.15")?.len() == 6
+    assert read_advisories(ADVISORIES_SAMPLE, "0.0.22")?[0].fixed_in == ["0.0.23"]
+}
+
+test "ranges" {
+    assert in_range("1.5", ">= 1.0, < 2.0")
+    assert !in_range("2.0", ">= 1.0, < 2.0")
+    assert in_range("1.0", "= 1.0")
+    assert in_range("1.0", "whatever")
+}
+
+test "deps.dev's versions leave out what is older than installed" {
+    let json = r#"{"versions":[{"versionKey":{"version":"2.1.0-alpha1"},"publishedAt":"2026-12-24T00:00:00Z"},{"versionKey":{"version":"2.0.9"},"publishedAt":"2026-12-25T00:00:00Z"},{"versionKey":{"version":"1.0.0"}},{"versionKey":{"version":"2.0.1"},"isDeprecated":true}]}"#
+    let list = read_versions(json, "2.0.0", at("2026-12-26T00:00:00Z"))?
+    assert list.len() == 3
+    assert list[0] == Release { version: "2.0.1", notes: "deprecated" }
+    assert list[1].age_hours == .Some(24)
+    assert list[2].prerelease
+}
+
+test "only a plain repository name becomes part of an address" {
+    assert check_repo("https://github.com/anomalyco/blood")? == "anomalyco/blood"
+    for bad in ["blood", "a/b/c", "", "/x"] { assert (try check_repo(bad)) is .Err(Error.Invalid { .. }) }
+    assert check_repo("a/b?x=1")? == "a/b%3Fx%3D1"
+}
+
+test "curl's settings can't be broken out of" {
+    assert curl_quote("a\"\nurl = \"http://evil") == "a\\\"\\nurl = \\\"http://evil"
+}
+
+test "only whole names count as named in a manifest" {
+    let m = r#"{"dependencies":{"react-dom":"19","@types/react":"19","zod":"^4"}}"#
+    assert names_package(m, "zod")
+    assert names_package(m, "react-dom")
+    assert names_package(m, "@types/react")
+    assert !names_package(m, "react")
+    assert !names_package(m, "dom")
+}

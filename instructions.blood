@@ -1,0 +1,101 @@
+/// Reads `MAINT.md`. The prose is what counts. From it the model takes exact rules, which code
+/// enforces, and the things that need looking after even though no check reports them.
+namespace maint
+
+/// Something `MAINT.md` asks for by itself.
+@derive(std.Json, Eq, Show)
+pub struct Wish {
+    /// A short name that stays the same from run to run.
+    pub name: str
+    pub sentence: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Instructions {
+    pub rules: Vec<Rule> = []
+    pub wishes: Vec<Wish> = []
+}
+
+priv const READ_PROMPT: str = """
+    MAINT.md holds a project owner's instructions about maintenance. Take two things from it and call record once with both.
+
+    rules: every limit that a program can check exactly. Each is about one named thing.
+    - max_version: it must never go above this version.
+    - min_age_hours: a new version must have been out this many hours. Convert days to hours.
+    - never: true only when no upgrade of it is allowed at all. Leaving out one version, or taking only some kinds of upgrades, isn't that. None of these limits fits then, so don't record a rule for it.
+    - unless_critical: true only when the text says the limit doesn't hold if the version in use has a critical vulnerability.
+    Leave out anything that isn't one of these limits. Don't invent limits.
+
+    wishes: everything the owner wants looked after or done, such as keeping a named tool at its newest version, or a chore. A sentence that only forbids or limits something is not a wish. Always wanting the newest version of something is a wish, also when it comes with a limit such as a waiting time. Record it twice then: the limit as a rule, and the thing as a wish.
+
+    subject and name are the plain name of the thing, as the owner writes it. sentence is copied exactly from MAINT.md. When a later sentence adds an exception, copy both sentences.
+    """
+
+priv fn record_tool() -> str {
+    raw_tool("record", "Record what MAINT.md says.", r#"{"type":"object","properties":{"rules":{"type":"array","items":{"type":"object","properties":{"subject":{"type":"string"},"max_version":{"type":"string"},"min_age_hours":{"type":"integer"},"never":{"type":"boolean"},"unless_critical":{"type":"boolean"},"sentence":{"type":"string"}},"required":["subject","sentence"],"additionalProperties":false}},"wishes":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"sentence":{"type":"string"}},"required":["name","sentence"],"additionalProperties":false}}},"required":["rules","wishes"],"additionalProperties":false}"#)
+}
+
+/// The words of a text without line breaks or doubled spaces, to compare quotations.
+priv fn squeeze(text: str) -> str {
+    let out = ""
+    for word in text.replace("\n", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// Refuses rules that `MAINT.md` doesn't say, and rules that limit nothing.
+pub fn check_instructions(text: str, read: Instructions) -> Option<str> {
+    let all = squeeze(text)
+    for r in read.rules {
+        if !all.contains(squeeze(r.sentence)) || r.sentence.trim().is_empty() { return .Some("This sentence isn't in MAINT.md: ${r.sentence}") }
+        if r.max_version is .None && r.min_age_hours is .None && !r.never { return .Some("The rule about ${r.subject} limits nothing. Leave it out or say what it limits.") }
+        if r.max_version is .Some(v) && !is_version(v) { return .Some("\"$v\" isn't a version. Leave max_version out unless the sentence about ${r.subject} names one.") }
+        if r.min_age_hours is .Some(h) && h <= 0 { return .Some("min_age_hours for ${r.subject} has to be more than 0. Leave it out if the sentence names no waiting time.") }
+        if r.max_version is .Some(v) && !r.sentence.contains(v) { return .Some("$v isn't in the sentence about ${r.subject}.") }
+        if r.unless_critical && !std.text.ascii_lower_str(r.sentence).contains("critical") { return .Some("The sentence about ${r.subject} says nothing about critical vulnerabilities. If another sentence does, copy both.") }
+    }
+    for w in read.wishes {
+        if !all.contains(squeeze(w.sentence)) || w.sentence.trim().is_empty() { return .Some("This sentence isn't in MAINT.md: ${w.sentence}") }
+    }
+    .None
+}
+
+/// The lines of `MAINT.md` that no exact rule comes from. Only the model watches over these.
+pub fn unenforced(text: str, read: Instructions) -> Vec<str> {
+    let covered = ""
+    for r in read.rules { covered.push(squeeze(r.sentence)); covered.push(" ") }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let one = squeeze(line)
+        if !one.is_empty() && !one.starts_with("#") && !covered.contains(one) { out.push(one) }
+    }
+    out
+}
+
+pub fn read_instructions(text: str) -> Instructions needs { Model } fails { Error } {
+    if text.trim().is_empty() { return Instructions {} }
+    let messages: Vec<str> = [said("system", READ_PROMPT), said("user", "MAINT.md:\n\n$text")]
+    let problem = "it never called record"
+    for _ in 0..4 {
+        let answer = Model.chat(messages, "[${record_tool()}]")?
+        if answer.calls.is_empty() {
+            messages.push(said("assistant", answer.text))
+            messages.push(said("user", "Call record."))
+            continue
+        }
+        messages.push(called(answer))
+        for c in answer.calls {
+            let read = std.json.decode<Instructions>(c.arguments) catch {
+                std.json.Bad { .. } => { problem = "its answer had the wrong form"; messages.push(returned(c, "That isn't valid. Follow the schema.")); continue }
+            }
+            match check_instructions(text, read) {
+                .None => return read,
+                .Some(why) => { problem = why.clone(); messages.push(returned(c, "$why Call record again with everything, corrected.")) }
+            }
+        }
+    }
+    fail outside("The model couldn't make sense of MAINT.md: $problem")
+}
