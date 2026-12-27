@@ -134,6 +134,7 @@ Where step 1 stands:
 - **Not tried for real:** an alert to a phone (`maint alerts test`), and Linear.
 - **Not built:** a tool to read web pages, which needs a decision about what may leave the project.
 - **Indirect packages:** the vulnerable ones of a lockfile share one ticket, which names the lowest safe version of each. It is updated while it is open, and filed again for what is left if it was closed half done.
+- **Which packages the project names itself:** in a workspace, the manifests further down count too. Of several versions in `Cargo.lock`, it is the one that the project's own crates use; elsewhere the newest. The project's own packages are left out, because a registry may have a stranger's by the same name.
 - **Notices aren't vulnerabilities.** RustSec also lists packages that are only unmaintained: 11 of the 14 entries for `tempest-rs`. The model sees those as notices, and code refuses a ticket for an indirect package that has nothing else, unless it quotes an instruction. A ticket always has to name a version, so replacing a package by another one can't be asked for yet.
 
 Where step 2 stands:
@@ -144,6 +145,7 @@ Where step 2 stands:
 - **Binding in both directions:** when an instruction starts to forbid what an open ticket asks for, maint takes it back in a comment.
 - **Not built:** runtime and uptime checks, instructions for all projects at once, and an alert when the container itself won't start.
 - **Addresses:** the model is at `10.1.2.3` on `nebula`, which is fixed and reachable from containers on `prismatic`. oMLX starts by itself.
+- **Restarts:** FileVault is on and automatic login is off on `prismatic`, so after a restart maint waits until someone logs in there, as ptrack does.
 
 ## Not checked yet
 

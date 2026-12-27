@@ -74,12 +74,19 @@ priv fn matching_files(at: Checkout, part: str) -> str {
     out
 }
 
-/// Reads a file that belongs to the project. A link that leads out of it, or a file that usually
-/// holds secrets, is refused: what the model reads can end up in a ticket.
+/// Reads a file that belongs to the project, as much of it as the model can use.
 pub fn read_project_file(at: Checkout, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let text = read_whole_file(at, path)?
+    if text.len() <= MAX_FILE { return text }
+    "${text[..text.floor_char_boundary(MAX_FILE)]}\n... (${text.len() - MAX_FILE} more bytes)"
+}
+
+/// The same, whatever its length. A link that leads out of the project, or a file that usually
+/// holds secrets, is refused: what is read can end up in a ticket.
+pub fn read_whole_file(at: Checkout, path: str) -> str needs { std.sys.Fs } fails { Error } {
     if !at.files.contains(path) { fail Error.NotFound { message: "The project has no file $path." } }
     if base_name(path).starts_with(".env") { fail invalid("$path may hold secrets, so it can't be read.") }
-    let text = try {
+    try {
         let real = std.sys.Fs.resolve("${at.root}/$path")?
         if !real.starts_with("${std.sys.Fs.resolve(at.root)?}/") { fail invalid("$path leads out of the project.") }
         std.sys.Fs.read_text(real)?
@@ -88,8 +95,6 @@ pub fn read_project_file(at: Checkout, path: str) -> str needs { std.sys.Fs } fa
         std.Malformed { .. } => fail invalid("$path isn't text.")
         _ => ?
     }
-    if text.len() <= MAX_FILE { return text }
-    "${text[..text.floor_char_boundary(MAX_FILE)]}\n... (${text.len() - MAX_FILE} more bytes)"
 }
 
 priv fn search_files(at: Checkout, text: str) -> str needs { std.sys.Process } fails { Error } {

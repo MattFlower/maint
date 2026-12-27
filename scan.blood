@@ -58,7 +58,7 @@ pub fn locate(at: Checkout, wish: Wish) -> Subject needs { Model, Web, std.sys.P
 priv fn track(at: Checkout, name: str, a: TrackedArgs) -> Subject needs { Web, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     let installed = a.installed.trim()
     if !is_version(installed) { fail invalid("\"$installed\" isn't a version.") }
-    if !read_project_file(at, a.file)?.contains(installed) { fail invalid("${a.file} doesn't contain $installed.") }
+    if !read_whole_file(at, a.file)?.contains(installed) { fail invalid("${a.file} doesn't contain $installed.") }
     let releases: Vec<Release> = []
     let holes: Vec<Vulnerability> = []
     if !a.repo.trim().is_empty() {
@@ -98,29 +98,52 @@ pub fn read_maint_file(at: Checkout) -> str needs { std.sys.Fs } fails { Error }
     read_project_file(at, "MAINT.md")?
 }
 
+/// What a project says about the packages of one lockfile.
+priv struct Named { source: str, manifests: Vec<str>, used: Vec<str> }
+
+priv fn read_named(at: Checkout, source: str, mut run: Run) -> Named needs { std.sys.Fs } {
+    let manifests: Vec<str> = []
+    let used: Vec<str> = []
+    try {
+        for m in manifests_of(source, at.files) { manifests.push(read_whole_file(at, m)?) }
+        if manifests.is_empty() { fail Error.NotFound { message: "there is no ${manifest_for(source) ?? "manifest"}." } }
+        if base_name(source) == "Cargo.lock" { used = used_crates(read_whole_file(at, source)?) }
+    } catch { e => run.problems.push("Couldn't tell which packages in $source the project names itself: ${e.message()}") }
+    Named { source: source.clone(), manifests, used }
+}
+
+/// Whether the project names a package itself. Of several versions, it is the one that the
+/// lockfile says it uses, or else the newest.
+priv fn is_direct(s: Subject, n: Named, others: [Subject]) -> bool {
+    let cargo = base_name(s.source) == "Cargo.lock"
+    let named = false
+    for m in n.manifests { if if cargo { names_crate(m, s.name) } else { names_package(m, s.name) } { named = true; break } }
+    if !named || others.is_empty() { return named }
+    if cargo { return n.used.contains("${s.name} ${s.installed}") }
+    for o in others { if compare_versions(o.installed, s.installed) > 0 { return false } }
+    true
+}
+
 /// Adds the versions of every dependency the project names itself or that something is known about.
 /// The others are only there because something else needs them.
 priv fn dependency_subjects(at: Checkout, mut run: Run) -> Vec<Subject> needs { Web, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     let out: Vec<Subject> = []
     let found = scan_dependencies(at.root, at.files)?
     run.packages = found.len()
+    let known: Vec<Named> = []
     for s in found {
-        let manifest = manifest_for(s.source) ?? ""
+        let others: Vec<Subject> = []
+        for o in found { if o.name == s.name && o.ecosystem == s.ecosystem && o.source == s.source && o.installed != s.installed { others.push(o.clone()) } }
         let direct = true
-        if !manifest.is_empty() {
-            let folder = s.source[..s.source.len() - base_name(s.source).len()].clone()
-            let text = read_project_file(at, "$folder$manifest") catch {
-                e => { run.problems.push("Couldn't tell which packages in ${s.source} the project names itself: ${e.message()}"); "" }
-            }
-            direct = names_package(text, s.name)
+        if !(manifest_for(s.source) ?? "").is_empty() {
+            if known.is_empty() || known[known.len() - 1].source != s.source { known.push(read_named(at, s.source, mut run)) }
+            direct = is_direct(s, known[known.len() - 1], others)
         }
         if !direct && s.vulnerabilities.is_empty() && s.notices.is_empty() { continue }
         let releases = package_versions(s.ecosystem, s.name, s.installed) catch {
             e => { run.problems.push("No versions of ${s.name}: ${e.message()}"); [] }
         }
-        let same: u64 = 0
-        for o in found { if o.name == s.name && o.ecosystem == s.ecosystem && o.source == s.source { same += 1 } }
-        out.push(Subject { releases, indirect: !direct, repeated: same > 1, ..s.clone() })
+        out.push(Subject { releases, indirect: !direct, repeated: !others.is_empty(), ..s.clone() })
     }
     out
 }

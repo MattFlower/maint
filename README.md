@@ -60,7 +60,7 @@ curl -fsSLO https://raw.githubusercontent.com/MattFlower/maint/main/deploy/maint
 bash maint-mini install --model-url http://10.0.0.5:8989/v1 --ptrack https://ptrack.example.com
 ```
 
-Use the model's IP address, because containers don't know the names of computers on your network. Leave `--ptrack` out to file tickets in Linear. This starts maint and adds a login item that starts it again after a restart or a crash.
+Use the model's IP address, because containers don't know the names of computers on your network. Leave `--ptrack` out to file tickets in Linear. This starts maint and adds a login item that starts it again after a crash, and after a restart once you are logged in on that Mac.
 
 The script copies itself to `~/.maint/maint-mini`. Use that copy from then on. Give it the keys it asks for, and make your login:
 

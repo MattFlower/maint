@@ -82,3 +82,26 @@ test "only whole names count as named in a manifest" {
     assert !names_package(m, "react")
     assert !names_package(m, "dom")
 }
+
+test "a workspace's dependencies are listed further down" {
+    let files: Vec<str> = ["Cargo.toml", "Cargo.lock", "crates/app/Cargo.toml", "crates/core/Cargo.toml", "tools/fix/Cargo.toml", "tools/fix/Cargo.lock", "web/package.json"]
+    assert manifests_of("Cargo.lock", files) == ["Cargo.toml", "crates/app/Cargo.toml", "crates/core/Cargo.toml"]
+    assert manifests_of("tools/fix/Cargo.lock", files) == ["tools/fix/Cargo.toml"]
+}
+
+test "a crate counts as named where dependencies are listed" {
+    let m = "[package]\nname = \"app\"\n\n[dependencies]\nserde.workspace = true\ntokio = { version = \"1\", features = [\"time\", \"net\"] }\nyaml = { package = \"serde_yml\", version = \"0.0.12\" }\n\"quoted\" = \"1\"\n\n[target.'cfg(unix)'.dependencies.libc]\nversion = \"0.2\"\n"
+    for name in ["serde", "tokio", "serde_yml", "quoted", "libc"] { assert names_crate(m, name) }
+    for name in ["time", "net", "toki", "serde_json"] { assert !names_crate(m, name) }
+}
+
+test "Cargo.lock says which of several versions the project uses" {
+    let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"anyhow\",\n \"toml 0.8.23\",\n]\n\n[[package]]\nname = \"other\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"toml 1.2.3\",\n]\n"
+    assert used_crates(lock) == ["toml 0.8.23"]
+}
+
+test "the project's own packages aren't dependencies" {
+    let list = read_osv("/w", r#"{"results":[{"source":{"path":"/w/package-lock.json"},"packages":[{"package":{"name":"app","version":"1.0.0","ecosystem":"npm","purl":"pkg:npm/app@1.0.0?source=LOCAL"}},{"package":{"name":"is-odd","version":"3.0.1","ecosystem":"npm","purl":"pkg:npm/is-odd@3.0.1?source=PUBLIC_REGISTRY"}}]}]}"#)?
+    assert list.len() == 1
+    assert list[0].name == "is-odd"
+}

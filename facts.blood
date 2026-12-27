@@ -8,7 +8,7 @@ priv struct OsvEvent { fixed: Option<str> = .None }
 @derive(std.Json)
 priv struct OsvRange { kind: str = "", events: Vec<OsvEvent> = [] }
 @derive(std.Json)
-priv struct OsvName { name: str = "", version: str = "", ecosystem: str = "" }
+priv struct OsvName { name: str = "", version: str = "", ecosystem: str = "", purl: str = "" }
 @derive(std.Json)
 priv struct OsvExtra { informational: Option<str> = .None }
 @derive(std.Json)
@@ -45,6 +45,8 @@ pub fn read_osv(root: str, json: str) -> Vec<Subject> fails { Error } {
     let out: Vec<Subject> = []
     for result in report.results {
         for p in result.packages {
+            // A package of the project itself. A registry may have a stranger's by the same name.
+            if p.package.purl.contains("source=LOCAL") { continue }
             let found: Vec<Vulnerability> = []
             let notices: Vec<str> = []
             for g in p.groups {
@@ -142,6 +144,52 @@ pub fn scan_dependencies(root: str, files: [str]) -> Vec<Subject> needs { std.sy
     let found = read_osv(root, out.stdout)?
     if found.is_empty() { fail outside("osv-scanner found no packages in ${std.text.join(locks, ", ")}, which can't be right.") }
     found
+}
+
+priv fn folder_of(path: str) -> str { path[..path.len() - base_name(path).len()].clone() }
+
+/// The manifests that a lockfile covers: the one next to it, and in a workspace those further
+/// down, unless a lockfile of their own is closer.
+pub fn manifests_of(lockfile: str, files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let manifest = manifest_for(lockfile) ?? ""
+    let folder = folder_of(lockfile)
+    for f in files {
+        if base_name(f) != manifest || !f.starts_with(folder) { continue }
+        let closer = false
+        for other in files {
+            if folder_of(other).len() > folder.len() && f.starts_with(folder_of(other)) && manifest_for(other) == .Some(manifest.clone()) { closer = true }
+        }
+        if !closer { out.push(f.clone()) }
+    }
+    out
+}
+
+/// Whether a Cargo.toml names a crate where dependencies are listed. Its features often have the
+/// same names as crates that the project doesn't use itself.
+pub fn names_crate(manifest: str, name: str) -> bool {
+    for l in manifest.lines() {
+        let line = l.replace(" ", "").replace("\"", "'")
+        if line.starts_with("$name=") || line.starts_with("$name.") || line.starts_with("'$name'") || line.contains("package='$name'") { return true }
+        if line.starts_with("[") && (line.contains("dependencies.$name]") || line.contains("dependencies.'$name']")) { return true }
+    }
+    false
+}
+
+/// The crates that Cargo.lock has in several versions, each with the version that the project's
+/// own crates use, such as "toml 0.8.23". Own crates are those without a source.
+pub fn used_crates(lock: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in lock.split("[[package]]") {
+        if block.contains("\nsource = ") { continue }
+        for l in block.lines() {
+            let line = l.trim()
+            if !line.starts_with("\"") { continue }
+            let words = line.replace("\"", "").replace(",", "").split(" ")
+            if words.len() >= 2 { out.push("${words[0]} ${words[1]}") }
+        }
+    }
+    out
 }
 
 /// Whether a manifest names a package. Other packages are only there because something needs them.
