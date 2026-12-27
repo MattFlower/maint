@@ -54,6 +54,10 @@ pub struct Subject {
     pub installed: str = ""
     pub releases: Vec<Release> = []
     pub vulnerabilities: Vec<Vulnerability> = []
+    /// It is only there because another package needs it.
+    pub indirect: bool = false
+    /// The file holds other versions of it too, so the version is needed to tell them apart.
+    pub repeated: bool = false
 }
 
 pub fn Subject.has_critical(s: Subject) -> bool {

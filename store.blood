@@ -48,8 +48,18 @@ CREATE TABLE alerts(
 );
 "#
 
+priv const SCHEMA_V2: str = r#"
+ALTER TABLE decisions ADD COLUMN target TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN repo TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN worked_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN failure TEXT NOT NULL DEFAULT '';
+UPDATE projects SET added_at = CAST(strftime('%s', 'now') AS INTEGER);
+"#
+
 pub fn migrate() needs { sql.Db } fails { Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
+    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 }, sql.Migration { version: 2, name: "bundles and schedule", up: SCHEMA_V2 }]) catch { _ => fail Error.Storage { message: "The database couldn't be prepared. Is it maint's?" } }
 }
 
 priv fn storage(e: sql.Error) -> Error { Error.Storage { message: "Database error: ${std.text.show(e)}" } }
@@ -59,22 +69,54 @@ priv fn run_sql(q: sql.Query) needs { sql.Db } fails { Error } { let _ = q.exec(
 priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 @derive(sql.Row, Eq, Show)
-pub struct Project { pub id: i64, pub name: str, pub folder: str, pub team: str }
+pub struct Project {
+    pub id: i64
+    pub name: str
+    /// Where it is on this computer. Empty for one that is copied from GitHub.
+    pub folder: str
+    /// owner/name on GitHub.
+    pub repo: str
+    pub team: str
+    pub added_at: i64
+    /// When maint last began to look at it, and when that last worked.
+    pub started_at: i64
+    pub worked_at: i64
+    /// What went wrong the last time, if anything did.
+    pub failure: str
+}
 
-pub fn add_project(name: str, folder: str, team: str) needs { sql.Db } fails { Error } {
+priv const PROJECT: str = "SELECT id, name, folder, repo, team, added_at, started_at, worked_at, failure FROM projects"
+
+/// Adds a project, or changes where an existing one is. It has either a folder or a repository.
+pub fn add_project(name: str, folder: str, repo: str, team: str) -> Project needs { sql.Db, std.sys.Clock } fails { Error } {
     if name.trim().is_empty() || team.trim().is_empty() { fail invalid("A project needs a name and a team.") }
     let who = name.trim()
     let key = team.trim()
-    run_sql(sql"INSERT INTO projects(name, folder, team) VALUES($who, $folder, $key) ON CONFLICT(name) DO UPDATE SET folder = excluded.folder, team = excluded.team")?
+    let now = now_seconds()
+    run_sql(sql"INSERT INTO projects(name, folder, repo, team, added_at) VALUES($who, $folder, $repo, $key, $now) ON CONFLICT(name) DO UPDATE SET folder = excluded.folder, repo = excluded.repo, team = excluded.team, started_at = 0")?
+    find_project(who)?
+}
+
+/// Forgets a project and everything about it. Its tickets stay in the tracker.
+pub fn remove_project(id: i64) needs { sql.Db } fails { Error } { run_sql(sql"DELETE FROM projects WHERE id = $id")? }
+
+pub fn mark_started(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET started_at = $now WHERE id = $id")? }
+pub fn mark_worked(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } { let now = now_seconds(); run_sql(sql"UPDATE projects SET worked_at = $now, failure = '' WHERE id = $id")? }
+pub fn mark_failed(id: i64, failure: str) needs { sql.Db } fails { Error } { run_sql(sql"UPDATE projects SET failure = $failure WHERE id = $id")? }
+
+/// When the first decision that was put off is due, leaving out those that `since` already saw.
+pub fn next_decision(id: i64, since: i64) -> Option<i64> needs { sql.Db } fails { Error } {
+    let at = sql"SELECT COALESCE((SELECT min(due_at) FROM decisions WHERE project_id = $id AND due_at > $since), 0)".scalar<i64>() catch { e => fail storage(e) }
+    if at == 0 { .None } else { .Some(at) }
 }
 
 pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { Error } {
-    sql"SELECT id, name, folder, team FROM projects ORDER BY name".query_as<Project>() catch { e => fail storage(e) }
+    sql"${sql.frag(PROJECT)} ORDER BY name".query_as<Project>() catch { e => fail storage(e) }
 }
 
 pub fn find_project(name: str) -> Project needs { sql.Db } fails { Error } {
-    let found = sql"SELECT id, name, folder, team FROM projects WHERE name = $name".query_opt<Project>() catch { e => fail storage(e) }
-    let .Some(p) = found else { fail Error.NotFound { message: "There is no project $name. Add it with: maint project add $name --folder DIR --team KEY" } }
+    let found = sql"${sql.frag(PROJECT)} WHERE name = $name".query_opt<Project>() catch { e => fail storage(e) }
+    let .Some(p) = found else { fail Error.NotFound { message: "There is no project $name. Add it with: maint project add $name --repo OWNER/NAME --team KEY" } }
     p
 }
 
@@ -102,13 +144,19 @@ pub fn is_settled(project: i64, subject: str, facts: str) -> bool needs { sql.Db
     n > 0
 }
 
+/// The version that a subject was decided to move to, if a ticket was decided with these facts.
+pub fn ticket_target(project: i64, subject: str, facts: str) -> Option<str> needs { sql.Db } fails { Error } {
+    let found = sql"SELECT COALESCE((SELECT target FROM decisions WHERE project_id = $project AND subject = $subject AND facts = $facts AND action = 'Action.Ticket'), '')".scalar<str>() catch { e => fail storage(e) }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
 /// `again` is after how many hours to look again even though nothing changed.
 pub fn keep_decision(project: i64, subject: str, facts: str, d: Decision, again: Option<i64>) needs { sql.Db, std.sys.Clock } fails { Error } {
     let now = now_seconds()
     let action = std.text.show(d.action)
     let due: Option<i64> = .None
     if d.action == .Wait { due = .Some(now + d.hours * 3600) } else if again is .Some(hours) { due = .Some(now + hours * 3600) }
-    run_sql(sql"INSERT INTO decisions(project_id, subject, facts, action, reason, instruction, made_at, due_at) VALUES($project, $subject, $facts, $action, ${d.reason}, ${d.instruction}, $now, $due) ON CONFLICT(project_id, subject) DO UPDATE SET facts = excluded.facts, action = excluded.action, reason = excluded.reason, instruction = excluded.instruction, made_at = excluded.made_at, due_at = excluded.due_at")?
+    run_sql(sql"INSERT INTO decisions(project_id, subject, facts, action, target, reason, instruction, made_at, due_at) VALUES($project, $subject, $facts, $action, ${d.target}, ${d.reason}, ${d.instruction}, $now, $due) ON CONFLICT(project_id, subject) DO UPDATE SET facts = excluded.facts, target = excluded.target, action = excluded.action, reason = excluded.reason, instruction = excluded.instruction, made_at = excluded.made_at, due_at = excluded.due_at")?
 }
 
 @derive(sql.Row, Eq, Show)
@@ -127,6 +175,9 @@ pub fn keep_ticket(project: i64, t: TicketRow) needs { sql.Db, std.sys.Clock } f
     let now = now_seconds()
     run_sql(sql"INSERT INTO tickets(uid, project_id, subject, target, holes, title, body, priority, made_at) VALUES(${t.uid}, $project, ${t.subject}, ${t.target}, ${t.holes}, ${t.title}, ${t.body}, ${t.priority}, $now)")?
 }
+
+/// Forgets a ticket that never reached the tracker.
+pub fn drop_ticket(uid: str) needs { sql.Db } fails { Error } { run_sql(sql"DELETE FROM tickets WHERE uid = $uid AND identifier = ''")? }
 
 pub fn mark_filed(uid: str, filed: Filed) needs { sql.Db } fails { Error } {
     run_sql(sql"UPDATE tickets SET identifier = ${filed.identifier}, url = ${filed.url} WHERE uid = $uid")?

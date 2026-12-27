@@ -147,3 +147,15 @@ test "limits without a value are not accepted" {
     assert check_instructions(text, Instructions { rules: [Rule { min_age_hours: .Some(0), ..r.clone() }] }).is_some()
     assert check_instructions("Stay below React 19.", Instructions { rules: [Rule { subject: "React", max_version: .Some("19"), sentence: "Stay below React 19." }] }) is .None
 }
+
+test "the lowest version that has every fix" {
+    let s = Subject { vulnerabilities: [critical("1.2.3")], ..foo("1.2.0") }
+    assert lowest_fix(s, []) == .Some("1.2.3")
+    s.vulnerabilities.push(critical("1.2.4"))
+    assert lowest_fix(s, []) == .Some("1.2.4")
+    assert lowest_fix(s, [cap()]) is .None
+    // The fix in 0.9.5 is for an older line and says nothing about 1.x.
+    let lines = Vulnerability { fixed_in: ["0.9.5", "1.4.0"], ..critical("1") }
+    assert lowest_fix(Subject { vulnerabilities: [lines], ..foo("1.2.0") }, []) == .Some("1.4.0")
+    assert lowest_fix(Subject { vulnerabilities: [Vulnerability { fixed_in: [], ..critical("1") }], ..foo("1.2.0") }, []) is .None
+}

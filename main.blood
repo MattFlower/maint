@@ -8,15 +8,19 @@ priv const USAGE: str = """
     maint: finds what your projects need and files tickets for it
 
     Usage:
-      maint project add NAME --folder DIR --team KEY
-                                    watch a project; its tickets go to that team
-      maint project list            show the projects
+      maint project add NAME --repo OWNER/NAME --team KEY
+                                    watch a project on GitHub; its tickets go to that team
+                                    use --folder DIR instead for one on this computer
+      maint project list            show the projects, and how the last look at each went
+      maint project remove NAME     stop watching a project
+      maint serve                   keep running: look at every project every 6 hours
       maint scan NAME               look at a project, file tickets and send alerts
         --dry-run                   only show what would be decided; NAME may also be a folder
         --only SUBJECT              look at one thing
       maint instructions NAME       show how maint understands a project's MAINT.md
       maint alerts                  send alerts that are waiting, and again those nobody acknowledged
       maint alerts test             send a test alert to your phone, even at night
+      maint backup FILE             copy the database; - writes it to standard output
 
     Environment:
       MAINT_DB          database file (default: ~/.maint/maint.db)
@@ -25,9 +29,11 @@ priv const USAGE: str = """
       MAINT_PTRACK_URL  ptrack's address, such as https://ptrack.example.com. Without it, tickets
                         go to Linear.
       MAINT_SECRETS     folder with one file per key; without it, keys come from the Mac's keychain
+      MAINT_LISTEN      127.0.0.1 (default) or 0.0.0.0, for serve
+      MAINT_PORT        default 7879
       MAINT_TRACE       set it to show what the model looks at
 
-    Keys: omlx, ptrack or linear, pushover-token, pushover-user
+    Keys: omlx, ptrack or linear, pushover-token, pushover-user, and github for private repositories
     """
 
 @derive(Eq, Show)
@@ -36,6 +42,7 @@ pub struct Options {
     /// A project's name, or a folder.
     pub name: str = ""
     pub folder: str = ""
+    pub repo: str = ""
     pub team: str = ""
     pub dry_run: bool = false
     pub only: Option<str> = .None
@@ -51,14 +58,14 @@ pub fn parse_args(argv: [str]) -> Options fails { Error } {
             "-h" | "--help" | "help" => return Options {},
             "--version" => return Options { command: "version" },
             "--dry-run" => out.dry_run = true,
-            "--only" | "--folder" | "--team" => {
+            "--only" | "--folder" | "--repo" | "--team" => {
                 i += 1
                 if i >= argv.len() { fail invalid("$arg needs a value.") }
                 let value = argv[i].clone()
-                match arg { "--only" => out.only = .Some(value), "--folder" => out.folder = value, _ => out.team = value }
+                match arg { "--only" => out.only = .Some(value), "--folder" => out.folder = value, "--repo" => out.repo = value, _ => out.team = value }
             }
             _ => {
-                if arg.starts_with("-") { fail invalid("Unknown argument \"$arg\". Run maint --help.") }
+                if arg.starts_with("-") && arg != "-" { fail invalid("Unknown argument \"$arg\". Run maint --help.") }
                 words.push(arg)
             }
         }
@@ -68,14 +75,16 @@ pub fn parse_args(argv: [str]) -> Options fails { Error } {
     let known = std.text.join(words, " ")
     match words[0].clone() {
         "scan" | "instructions" if words.len() == 2 => { out.command = words[0].clone(); out.name = words[1].clone() }
-        "alerts" if words.len() == 1 => out.command = "alerts",
+        "serve" | "watch" | "alerts" if words.len() == 1 => out.command = known.clone(),
+        "backup" if words.len() == 2 => { out.command = "backup"; out.name = words[1].clone() }
         "alerts" if known == "alerts test" => out.command = "alerts test",
         "project" if known == "project list" => out.command = known.clone(),
         "project" if words.len() == 3 && words[1] == "add" => {
-            if out.folder.is_empty() || out.team.is_empty() { fail invalid("maint project add needs --folder and --team.") }
+            if out.folder.is_empty() == out.repo.is_empty() || out.team.is_empty() { fail invalid("maint project add needs --team, and either --repo or --folder.") }
             out.command = "project add"
             out.name = words[2].clone()
         }
+        "project" if words.len() == 3 && words[1] == "remove" => { out.command = "project remove"; out.name = words[2].clone() }
         _ => fail invalid("maint doesn't know \"$known\". Run maint --help."),
     }
     out
@@ -103,7 +112,12 @@ pub fn show_instructions(text: str, read: Instructions) -> str {
 
 pub fn show_run(run: Run) -> str {
     let out = ""
+    let bundles: Vec<str> = []
     for d in run.decisions {
+        if d.action == .Ticket && !d.bundle.is_empty() {
+            if !bundles.contains(d.bundle) { bundles.push(d.bundle.clone()) }
+            continue
+        }
         let head = match d.action {
             .Ticket => "TICKET  ${d.title}",
             .Wait => "WAIT    ${d.subject}: ${d.hours} hours",
@@ -112,6 +126,10 @@ pub fn show_run(run: Run) -> str {
         }
         out.push("$head\n        ${squeeze(d.reason)}\n")
         if !d.instruction.trim().is_empty() { out.push("        MAINT.md: \"${squeeze(d.instruction)}\"\n") }
+    }
+    for b in bundles {
+        out.push("TICKET  Vulnerable indirect packages in $b, all in one ticket:\n")
+        for d in run.decisions { if d.action == .Ticket && d.bundle == b { out.push("        - ${d.subject} to at least ${d.target}: ${squeeze(d.reason)}\n") } }
     }
     if run.decisions.is_empty() { out.push("Nothing to decide.\n") }
     out.push("\n${run.packages} packages looked at.\n")
@@ -145,17 +163,74 @@ priv fn preview(options: Options, folder: str, trace: bool) -> u8 needs { Model,
     if run.problems.is_empty() { 0 } else { 2 }
 }
 
-priv fn work(options: Options) -> u8 needs { sql.Db, Secrets, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Error, std.sys.IoError } {
+/// The project's files, after getting their newest state from GitHub if that is where they are.
+priv fn open_project(p: Project, data: str, trace: bool) -> Checkout needs { Secrets, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    if p.repo.is_empty() { return Checkout { trace, ..open_checkout(p.folder)? } }
+    let folder = "$data/repos/${p.id}"
+    // Public repositories need no token.
+    let token = Secrets.read("github") catch { _ => "" }
+    sync_repo(p.repo, folder, token)?
+    Checkout { trace, ..open_checkout(folder)? }
+}
+
+priv fn show_project(p: Project, now: i64) -> str {
+    let last = if p.worked_at == 0 { "not checked yet" } else { "checked ${(now - p.worked_at) / 60} minutes ago" }
+    let out = "${p.name}  ${if p.repo.is_empty() { p.folder.clone() } else { p.repo.clone() }}  ${p.team}  $last\n"
+    if !p.failure.is_empty() { out.push("    FAILING: ${squeeze(p.failure)}\n") }
+    out
+}
+
+/// Writes a complete copy of the database, taken while maint keeps running. Emptying the log and
+/// then holding the write lock guarantees that the main file alone is complete and stays still.
+priv fn backup(path: str, target: str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    let ready = false
+    for _ in 0..20 {
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) catch { e => fail storage(e) }
+        let tx = sql.Db.begin(sql.TxMode.Immediate) catch { e => fail storage(e) }
+        defer { let _ = (try sql.Db.rollback(tx)).ok() }
+        // A write that slipped in before the lock is in the log, so start over.
+        let log = std.sys.Fs.read("$path-wal") ?? []
+        if log.is_empty() {
+            bytes = std.sys.Fs.read(path)?
+            ready = true
+            break
+        }
+    }
+    if !ready { fail Error.Storage { message: "The database is too busy to copy. Try again." } }
+    if target == "-" { return std.sys.Stdio.write_out(bytes)? }
+    if std.sys.Fs.exists(target)? { fail invalid("$target already exists.") }
+    std.sys.Fs.write(target, bytes)?
+}
+
+priv fn parse_port(text: str) -> u16 fails { Error } {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n == 0 || n > 65535 { fail invalid("\"$text\" isn't a port number.") }
+    n.to_u16()
+}
+
+priv fn work(options: Options, data: str) -> u8 needs { sql.Db, Secrets, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Error, std.sys.IoError } {
     migrate()?
     match options.command {
         "project add" => {
-            let at = open_checkout(options.folder)?
-            add_project(options.name, at.root, options.team)?
-            std.sys.Stdio.write_out("Watching ${options.name} in ${at.root}. Its tickets go to ${options.team}.\n")?
+            let folder = if options.repo.is_empty() { open_checkout(options.folder)?.root } else { "" }
+            let known = (try find_project(options.name)).ok().is_some()
+            let p = add_project(options.name, folder, if options.repo.is_empty() { "" } else { check_repo(options.repo)? }, options.team)?
+            let at = open_project(p, data, false) catch { e => { if !known { remove_project(p.id)? }; fail e } }
+            let rules = if at.files.contains("MAINT.md") { "It has a MAINT.md." } else { "It has no MAINT.md, so everything that is out of date gets a ticket." }
+            std.sys.Stdio.write_out("Watching ${p.name}: ${at.files.len()} files. Its tickets go to ${p.team}. $rules\n")?
             return 0
         }
+        "project remove" => {
+            let p = find_project(options.name)?
+            remove_project(p.id)?
+            if !p.repo.is_empty() && std.sys.Fs.exists("$data/repos/${p.id}")? { std.sys.Fs.remove_tree("$data/repos/${p.id}")? }
+            std.sys.Stdio.write_out("Stopped watching ${p.name}. Its tickets are still in the tracker.\n")?
+            return 0
+        }
+        "watch" => { keep_watch(); return 0 }
         "project list" => {
-            for p in list_projects()? { std.sys.Stdio.write_out("${p.name}  ${p.folder}  ${p.team}\n")? }
+            for p in list_projects()? { std.sys.Stdio.write_out(show_project(p, now_seconds()))? }
             return 0
         }
         _ => (),
@@ -167,16 +242,23 @@ priv fn work(options: Options) -> u8 needs { sql.Db, Secrets, std.tasks.Tasks, s
     if options.command == "scan" || options.command == "instructions" {
         let omlx = Secrets.read("omlx")?
         if options.dry_run || options.command == "instructions" {
-            let folder = if std.sys.Fs.exists("${options.name}/.")? { options.name.clone() } else { find_project(options.name)?.folder }
+            let folder = if std.sys.Fs.exists("${options.name}/.")? { options.name.clone() } else { open_project(find_project(options.name)?, data, false)?.root }
             return provide { Web.Curl, Model.OpenAi(model_url, model, omlx) } { preview(options, folder, trace)? }
         }
         let project = find_project(options.name)?
-        let at = Checkout { trace, ..open_checkout(project.folder)? }
+        let at = open_project(project, data, trace)?
         let ptrack = std.sys.Env.var_non_empty("MAINT_PTRACK_URL")
         let url = "https://api.linear.app/graphql"
         if ptrack is .Some(base) { url = "$base/graphql" }
         let key = Secrets.read(if ptrack.is_some() { "ptrack" } else { "linear" })?
-        run = provide { Web.Curl, Model.OpenAi(model_url, model, omlx), Tracker.Linear(url, key, project.team) } { maintain(project, at, model, options.only)? }
+        run = provide { Web.Curl, Model.OpenAi(model_url, model, omlx), Tracker.Linear(url, key, project.team) } {
+            let r = maintain(project, at, model, options.only)?
+            if !r.problems.is_empty() && !has_model(model_url, model, omlx) {
+                r.failed = true
+                r.problems.push("The model $model couldn't be reached at ${host_of(model_url)}.")
+            }
+            r
+        }
     }
     provide { Web.Curl, Notifier.Pushover(Secrets.read("pushover-token")?, Secrets.read("pushover-user")?) } {
         if options.command == "alerts test" {
@@ -190,7 +272,7 @@ priv fn work(options: Options) -> u8 needs { sql.Db, Secrets, std.tasks.Tasks, s
     if options.command != "scan" { for p in run.problems { text.push("PROBLEM ${squeeze(p)}\n") } }
     text.push(show_done(run))
     std.sys.Stdio.write_out(if text.is_empty() { "Nothing is waiting.\n" } else { text })?
-    if run.problems.is_empty() { 0 } else { 2 }
+    if run.failed { 1 } else if run.problems.is_empty() { 0 } else { 2 }
 }
 
 pub fn main() -> u8 {
@@ -202,10 +284,23 @@ pub fn main() -> u8 {
                 "version" => { std.sys.Stdio.write_out("maint $VERSION\n")?; 0 }
                 _ => {
                     let path = database_path()?
+                    let data = std.path.parent(path) ?? "."
                     provide { sql.sqlite.Open(path, .{}) } {
+                        if options.command == "backup" { migrate()?; backup(path, options.name)?; return 0 }
+                        if options.command == "serve" {
+                            migrate()?
+                            let any = match std.sys.Env.var_non_empty("MAINT_LISTEN") ?? "127.0.0.1" {
+                                "127.0.0.1" => false,
+                                "0.0.0.0" => true,
+                                _ => fail invalid("MAINT_LISTEN must be 127.0.0.1 or 0.0.0.0."),
+                            }
+                            let port = parse_port(std.sys.Env.var_non_empty("MAINT_PORT") ?? "7879")?
+                            provide { Site } { serve(any, port)? }
+                            return 0
+                        }
                         match std.sys.Env.var_non_empty("MAINT_SECRETS") {
-                            .Some(folder) => provide { Secrets.Files(folder) } { work(options)? },
-                            .None => provide { Secrets.Keychain } { work(options)? },
+                            .Some(folder) => provide { Secrets.Files(folder) } { work(options, data)? },
+                            .None => provide { Secrets.Keychain } { work(options, data)? },
                         }
                     }
                 }

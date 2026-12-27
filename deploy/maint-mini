@@ -1,0 +1,300 @@
+#!/bin/bash
+# Runs maint on a Mac with Apple Container. See "Run it on a Mac mini" in the README.
+set -euo pipefail
+
+HOME_DIR="$HOME/.maint"
+CONFIG="$HOME_DIR/mini.conf"
+SECRETS="$HOME_DIR/secrets"
+SELF="$HOME_DIR/maint-mini"
+LABEL="local.maint"
+AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
+NAME="maint"
+VOLUME="maint-data"
+# launchd and ssh start with a short PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Defaults, which mini.conf can change.
+IMAGE="ghcr.io/mattflower/maint:latest"
+PORT=7879
+BIND=127.0.0.1
+MODEL="Qwen4-35B-A3B-8bit"
+MODEL_URL=""
+PTRACK_URL=""
+# shellcheck source=/dev/null
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'maint-mini: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: maint-mini COMMAND
+
+  install --model-url URL [--model NAME] [--ptrack URL] [--lan | --local] [--port N] [--image IMAGE]
+                    set up maint and start it now and at every login
+                    --model-url  where the model is, such as http://10.0.0.5:8989/v1
+                    --model      which model to use
+                    --ptrack     file tickets in the ptrack at this address, not in Linear
+                    --lan        let other computers on your network open it
+                    --local      this Mac only, which is how it starts out
+  secret set NAME   store a key: omlx, ptrack or linear, pushover-token, pushover-user, github
+  secret list       show which keys there are, not what they are
+  project add NAME --repo OWNER/NAME --team KEY
+                    watch a project (also: project list, project remove NAME)
+  scan NAME [--dry-run] [--only SUBJECT]
+                    look at a project now
+  instructions NAME show how maint understands a project's MAINT.md
+  alerts test       send a test alert to your phone
+  update            back up, then switch to the newest image
+  start | stop      start it, or stop it until the next start
+  status | logs     see how it is doing
+  backup [FILE]     copy the database, by default into ~/.maint/backups
+  restore FILE      replace the database with a backup
+  uninstall         remove the container and login item, and keep the data and keys
+EOF
+}
+
+need_container() {
+  command -v container >/dev/null || die "Apple Container isn't installed. Get it from https://github.com/apple/container/releases or run: brew install container"
+  service_is_up || container system start --enable-kernel-install >&2
+}
+
+# Over SSH, "container system status" reports a service that is running as missing, so ask it
+# for something instead.
+service_is_up() { container list --quiet >/dev/null 2>&1; }
+
+is_running() { container list --quiet 2>/dev/null | grep -qx "$NAME"; }
+exists() { container list --all --quiet 2>/dev/null | grep -qx "$NAME"; }
+
+need_running() {
+  need_container
+  is_running || die "maint isn't running. Start it with: maint-mini start"
+}
+
+save_config() {
+  {
+    say "# Settings for maint-mini. Run 'maint-mini start' after changing them."
+    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nMODEL=%q\nMODEL_URL=%q\nPTRACK_URL=%q\n' "$IMAGE" "$PORT" "$BIND" "$MODEL" "$MODEL_URL" "$PTRACK_URL"
+  } > "$CONFIG"
+}
+
+make_folders() {
+  mkdir -p "$HOME_DIR"
+  (umask 077; mkdir -p "$SECRETS")
+  chmod 700 "$SECRETS"
+}
+
+remove_container() {
+  if exists; then
+    container stop "$NAME" >/dev/null 2>&1 || true
+    container delete "$NAME" >/dev/null
+  fi
+}
+
+run_container() {
+  if ! container volume inspect "$VOLUME" >/dev/null 2>&1; then
+    container volume create "$VOLUME" >/dev/null
+  fi
+  # A new volume belongs to root, and maint doesn't run as root.
+  container run --progress none --rm --user 0 --volume "$VOLUME:/data" --entrypoint chown "$IMAGE" maint:maint /data
+  # Night is when it is night here, not in UTC.
+  local zone
+  zone="$(readlink /etc/localtime | sed 's#.*/zoneinfo/##')"
+  container run --progress none --detach --name "$NAME" --init --read-only --tmpfs /tmp --cap-drop ALL \
+    --cpus 2 --memory 1G \
+    --publish "$BIND:$PORT:7879" --volume "$VOLUME:/data" --volume "$SECRETS:/secrets:ro" \
+    --env "TZ=${zone:-UTC}" --env "MAINT_MODEL=$MODEL" --env "MAINT_MODEL_URL=$MODEL_URL" --env "MAINT_PTRACK_URL=$PTRACK_URL" \
+    "$IMAGE" >/dev/null
+}
+
+wait_until_up() {
+  for _ in $(seq 1 30); do
+    if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health"; then return 0; fi
+    sleep 0.5
+  done
+  container logs "$NAME" 2>&1 | tail -20 >&2 || true
+  die "maint didn't answer on port $PORT."
+}
+
+load_agent() {
+  mkdir -p "$(dirname "$AGENT")"
+  cat > "$AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$SELF</string><string>keep-running</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$HOME_DIR/mini.log</string>
+  <key>StandardErrorPath</key><string>$HOME_DIR/mini.log</string>
+</dict>
+</plist>
+EOF
+  unload_agent
+  launchctl bootstrap "gui/$(id -u)" "$AGENT" \
+    || say "Couldn't add the login item, so maint won't restart by itself. Log in at the Mac's own screen and run: maint-mini start"
+}
+
+unload_agent() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  # bootout returns before the job is gone.
+  for _ in $(seq 1 20); do
+    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+}
+
+start() {
+  need_container
+  make_folders
+  unload_agent
+  remove_container
+  run_container
+  wait_until_up
+  load_agent
+  say "maint is running at http://localhost:$PORT"
+}
+
+# launchd runs this every minute, because Apple Container has no restart policy.
+keep_running() {
+  # At login something else, such as Homebrew, may be starting the service already.
+  for _ in $(seq 1 15); do
+    if service_is_up; then break; fi
+    sleep 2
+  done
+  need_container
+  if is_running; then return 0; fi
+  say "$(date '+%Y-%m-%d %H:%M:%S') starting maint"
+  if exists; then container start "$NAME" >/dev/null || { remove_container; run_container; }
+  else run_container; fi
+}
+
+is_url() { case "$1" in http://?*|https://?*) ;; *) return 1 ;; esac; case "$1" in *[!A-Za-z0-9.:/_-]*) return 1 ;; esac; }
+
+install_it() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lan) BIND=0.0.0.0 ;;
+      --local) BIND=127.0.0.1 ;;
+      --model-url) [ $# -ge 2 ] || die "--model-url needs an address"; is_url "$2" || die "--model-url needs an address such as http://10.0.0.5:8989/v1"; MODEL_URL="${2%/}"; shift ;;
+      --model) [ $# -ge 2 ] || die "--model needs a name"; MODEL="$2"; shift ;;
+      --ptrack) [ $# -ge 2 ] || die "--ptrack needs an address"; is_url "$2" || die "--ptrack needs an address such as https://ptrack.example.com"; PTRACK_URL="${2%/}"; shift ;;
+      --port) [ $# -ge 2 ] || die "--port needs a number"; PORT="$2"; shift ;;
+      --image) [ $# -ge 2 ] || die "--image needs a name"; IMAGE="$2"; shift ;;
+      *) die "install doesn't know $1" ;;
+    esac
+    shift
+  done
+  case "$PORT" in ""|*[!0-9]*) die "--port needs a number" ;; esac
+  [ -n "$MODEL_URL" ] || die "install needs --model-url, such as http://10.0.0.5:8989/v1. Use an IP address, because containers don't know the names of computers on your network."
+  [ "$(uname -m)" = arm64 ] || die "Apple Container needs a Mac with Apple silicon."
+  need_container
+  # Installing again also updates, so fetch a published image even when an older copy is here.
+  case "$IMAGE" in
+    */*) container image pull "$IMAGE" || container image inspect "$IMAGE" >/dev/null ;;
+    *) container image inspect "$IMAGE" >/dev/null 2>&1 || die "There is no local image named $IMAGE." ;;
+  esac
+  make_folders
+  if is_running; then backup; fi
+  save_config
+  if [ "$0" != "$SELF" ]; then cp "$0" "$SELF"; chmod 755 "$SELF"; fi
+  start
+  say "Manage it with $SELF"
+  local tracker=linear key
+  if [ -n "$PTRACK_URL" ]; then tracker=ptrack; fi
+  for key in omlx "$tracker" pushover-token pushover-user; do
+    [ -s "$SECRETS/$key" ] || say "Still needed: $SELF secret set $key"
+  done
+}
+
+secret() {
+  local action="${1:-}" key="${2:-}" value
+  make_folders
+  case "$action" in
+    list)
+      for key in omlx ptrack linear pushover-token pushover-user github; do
+        if [ -s "$SECRETS/$key" ]; then say "$key: set"; else say "$key: -"; fi
+      done ;;
+    set)
+      case "$key" in omlx|ptrack|linear|pushover-token|pushover-user|github) ;; *) die "secret set needs one of: omlx ptrack linear pushover-token pushover-user github" ;; esac
+      if [ -t 0 ]; then read -r -s -p "$key: " value; say ""; else read -r value || [ -n "$value" ] || die "Nothing was given."; fi
+      [ -n "$value" ] || die "Nothing was given."
+      (umask 077; printf '%s\n' "$value" > "$SECRETS/$key.new")
+      mv "$SECRETS/$key.new" "$SECRETS/$key"
+      say "Stored $key. maint uses it from now on." ;;
+    *) die "secret needs: set NAME, or list" ;;
+  esac
+}
+
+in_maint() {
+  need_running
+  container exec "$NAME" maint "$@"
+}
+
+# Checks a database file without leaving SQLite's helper files next to it.
+is_sound() {
+  local uri="${1//%/%25}"; uri="${uri//\?/%3f}"; uri="${uri//#/%23}"
+  [ "$(sqlite3 "file:$uri?immutable=1" 'PRAGMA integrity_check' 2>/dev/null)" = ok ]
+}
+
+backup() {
+  need_running
+  local file="${1:-}"
+  if [ -z "$file" ]; then
+    mkdir -p "$HOME_DIR/backups"
+    file="$HOME_DIR/backups/maint-$(date +%Y%m%d-%H%M%S).db"
+  fi
+  [ ! -e "$file" ] || die "$file already exists."
+  if ! (umask 077; container exec "$NAME" maint backup - > "$file.part"); then rm -f "$file.part"; die "The backup failed."; fi
+  is_sound "$file.part" || die "The backup is damaged. It was left at $file.part"
+  mv "$file.part" "$file"
+  say "Backed up to $file"
+}
+
+restore() {
+  local file="${1:-}"
+  [ -f "$file" ] || die "restore needs a backup file"
+  is_sound "$file" || die "$file isn't a working database."
+  backup
+  unload_agent
+  remove_container
+  container run --progress none --rm --interactive --user 0 --volume "$VOLUME:/data" --entrypoint sh "$IMAGE" -c \
+    'cat > /data/new.db && chown maint:maint /data/new.db && rm -f /data/maint.db-wal /data/maint.db-shm && mv /data/new.db /data/maint.db' < "$file"
+  start
+}
+
+update() {
+  need_running
+  backup
+  container image pull "$IMAGE"
+  start
+}
+
+status() {
+  need_container
+  container list --all | awk -v n="$NAME" 'NR==1 || $1==n'
+  if is_running; then say ""; in_maint project list; fi
+}
+
+command="${1:-help}"
+[ $# -eq 0 ] || shift
+case "$command" in
+  install) install_it "$@" ;;
+  secret) secret "$@" ;;
+  project|scan|instructions|alerts) in_maint "$command" "$@" ;;
+  update) update ;;
+  start) start ;;
+  stop) need_container; unload_agent; rm -f "$AGENT"; if is_running; then container stop "$NAME" >/dev/null; fi; say "Stopped." ;;
+  status) status ;;
+  logs) need_container; container logs "$@" "$NAME" ;;
+  backup) backup "$@" ;;
+  restore) restore "$@" ;;
+  uninstall) need_container; unload_agent; rm -f "$AGENT"; remove_container
+    say "Removed. What maint remembers is still in the volume $VOLUME, and your keys and backups are in $HOME_DIR."
+    say "To delete what it remembers too: container volume delete $VOLUME" ;;
+  keep-running) keep_running ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

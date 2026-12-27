@@ -1,0 +1,38 @@
+/// Keeps copies of GitHub repositories, for projects that aren't in a folder on this computer.
+namespace maint
+
+/// Prints the token when git asks for a login. The token itself is only in git's environment, so
+/// it shows up in no process list and in no file.
+priv const LOGIN: str = "credential.helper=!f() { echo username=x-access-token; echo \"password=$$MAINT_GIT_TOKEN\"; }; f"
+
+priv fn git(folder: str, token: str, arguments: [str]) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command("git")
+    // Nothing from this computer's own git settings applies, and an empty helper clears the list.
+    for a in ["-C", folder.clone(), "-c", "core.hooksPath=/dev/null", "-c", "credential.helper="] { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = ["PATH=${std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin"}", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+    if !token.is_empty() {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, LOGIN)
+        env.push("MAINT_GIT_TOKEN=$token")
+    }
+    for a in arguments { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail outside("Couldn't run git: ${std.text.show(kind)}") }
+    if !(out.status is .Code { code } && code == 0) { fail outside("git ${arguments[0]} failed. ${shorten(squeeze(out.stderr), 300)}") }
+}
+
+/// Makes `folder` the newest state of the repository's default branch. Only that state is
+/// fetched, without its history.
+pub fn sync_repo(repo: str, folder: str, token: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    let name = check_repo(repo)?
+    let new = !(std.sys.Fs.exists("$folder/.git") ?? false)
+    if new {
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail outside("Couldn't make $folder: ${std.text.show(kind)}") }
+        git(folder, "", ["init", "--quiet"])?
+    }
+    git(folder, token, ["fetch", "--quiet", "--depth", "1", "--no-tags", "https://github.com/$name.git", "HEAD"]) catch {
+        e => fail outside("Couldn't get $name from GitHub. If it is private, the key github needs read access to its contents. ${e.message()}")
+    }
+    git(folder, "", ["reset", "--quiet", "--hard", "FETCH_HEAD"])?
+}

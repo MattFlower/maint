@@ -18,6 +18,12 @@ priv const PATIENCE: u64 = 6
 /// Whether asking again later may help. oMLX answers 500 when its engine's queue is full.
 priv fn is_busy(status: u64) -> bool { status == 429 || (status >= 500 && status <= 504 && status != 501) }
 
+/// Whether the server at `url` answers and has the model. A failed decision alone doesn't tell.
+pub fn has_model(url: str, name: str, key: str) -> bool needs { Web } {
+    let r = Web.send(Request { url: "$url/models", headers: ["Authorization: Bearer $key"], seconds: 20 }) catch { _ => return false }
+    r.status == 200 && r.body.replace(" ", "").contains("\"id\":${std.json.encode(name)}")
+}
+
 pub layer Model.OpenAi(url: str, name: str, key: str): Model needs { Web, std.sys.Clock } {
     fn chat(messages: [str], tools: str) -> Answer fails { Error } {
         let body = "{\"model\":${std.json.encode(name)},\"temperature\":0.2,\"max_tokens\":6000,\"tool_choice\":\"auto\",\"tools\":$tools,\"messages\":["

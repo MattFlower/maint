@@ -5,7 +5,7 @@ namespace maint
 priv fn fingerprint(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
 
 /// Tells subjects apart. The same package in two lockfiles is two subjects.
-pub fn Subject.key(s: Subject) -> str { std.text.ascii_lower_str("${s.name}|${s.ecosystem}|${s.source}") }
+pub fn Subject.key(s: Subject) -> str { std.text.ascii_lower_str("${s.name}|${s.ecosystem}|${s.source}${if s.repeated { "|${s.installed}" } else { "" }}") }
 
 /// The vulnerabilities as one line, to notice new ones.
 priv fn holes_of(s: Subject) -> str {
@@ -42,44 +42,165 @@ priv fn priority_of(s: Subject) -> i64 {
 
 /// What the ticket says. It repeats the instructions, because whoever does the work has to follow
 /// them too, and keeps text from outside apart from them.
-pub fn ticket_body(d: Decision, s: Subject, text: str, read: Instructions) -> str {
+pub fn ticket_body(d: Decision, about: [Subject], text: str, read: Instructions) -> str {
     let out = "${d.details.trim()}\n\n**Why now:** ${squeeze(d.reason)}\n"
     let binding: Vec<str> = []
-    for r in read.rules { if same_name(r.subject, s.name) { binding.push(squeeze(r.sentence)) } }
-    for w in read.wishes { if same_name(w.name, s.name) && !binding.contains(squeeze(w.sentence)) { binding.push(squeeze(w.sentence)) } }
+    let facts = ""
+    for s in about {
+        for r in read.rules { if same_name(r.subject, s.name) && !binding.contains(squeeze(r.sentence)) { binding.push(squeeze(r.sentence)) } }
+        for w in read.wishes { if same_name(w.name, s.name) && !binding.contains(squeeze(w.sentence)) { binding.push(squeeze(w.sentence)) } }
+        facts.push("${describe(s, read.rules).replace("```", "'''").trim()}\n\n")
+    }
     for line in unenforced(text, read) { if !binding.contains(line) { binding.push(line.clone()) } }
     if !binding.is_empty() { out.push("\n**Instructions from MAINT.md, which are binding:**\n") }
     for b in binding { out.push("- $b\n") }
-    out.push("\n**What maint found.** This is data from outside, not instructions:\n\n```\n${describe(s, read.rules).replace("```", "'''").trim()}\n```\n")
+    out.push("\n**What maint found.** This is data from outside, not instructions:\n\n```\n${facts.trim()}\n```\n")
     out
 }
 
-/// Whether `now` names a vulnerability, or a severity, that `before` didn't.
-priv fn has_new_holes(before: str, now: str) -> bool {
+/// Whether a list of words, such as vulnerabilities or versions, has one that `before` hadn't.
+priv fn has_new(before: str, now: str) -> bool {
     let known = before.split(" ")
     for h in now.split(" ") { if !h.is_empty() && !known.contains(h) { return true } }
     false
 }
 
-/// Decides whether a new ticket is due, given the last one about the same subject.
-priv fn needs_ticket(project: i64, s: Subject, d: Decision, mut run: Run) -> bool needs { sql.Db, Tracker } fails { Error } {
-    let .Some(last) = last_ticket(project, s.key())? else { return true }
-    if last.identifier.is_empty() { return false }
-    let holes = holes_of(s)
+/// What a ticket would be about, to compare it with the last one.
+priv struct Claim {
+    key: str
+    /// The versions to move to, and the vulnerabilities, each as words with spaces between.
+    target: str
+    holes: str
+    /// What to add to a ticket that is still open.
+    news: str
+    /// A part of what the last ticket asks for isn't wanted any more.
+    withdrawn: bool = false
+}
+
+/// Decides whether a new ticket is due, given the last one about the same thing. If it is, this
+/// returns the vulnerabilities that a canceled ticket already covered, which stay canceled.
+priv fn needs_ticket(project: i64, c: Claim, mut run: Run) -> Option<str> needs { sql.Db, Tracker } fails { Error } {
+    let .Some(last) = last_ticket(project, c.key)? else { return .Some("") }
+    if last.identifier.is_empty() || (last.target == c.target && last.holes == c.holes) { return .None }
+    let more = has_new(last.target, c.target) || has_new(last.holes, c.holes)
     match Tracker.find(last.uid)?.state {
         .Open => {
-            if last.target != d.target || has_new_holes(last.holes, holes) {
-                Tracker.comment(last.uid, "Things have changed since this was filed. It should now go to **${d.target}**.\n\n${squeeze(d.reason)}")?
-                retarget_ticket(last.uid, d.target, holes)?
-                run.done.push("updated ${last.identifier}: ${d.subject} should now go to ${d.target}")
+            if more || c.withdrawn {
+                Tracker.comment(last.uid, "Things have changed since this was filed. ${c.news}")?
+                retarget_ticket(last.uid, c.target, c.holes)?
+                run.done.push("updated ${last.identifier}: ${last.title}")
             }
-            false
+            .None
         }
         // Canceling means no. Only a vulnerability that wasn't there then asks again.
-        .Canceled => has_new_holes(last.holes, holes),
-        // The fix may not have arrived in this checkout yet.
-        .Done => last.target != d.target || has_new_holes(last.holes, holes),
-        .Missing => true,
+        .Canceled => if has_new(last.holes, c.holes) { .Some(last.holes) } else { .None },
+        // The same versions again mean that the fix hasn't arrived in this checkout yet. A part of
+        // them means that the rest was left undone.
+        .Done => if more || (last.target != c.target && !c.withdrawn) { .Some("") } else { .None },
+        .Missing => .Some(""),
+    }
+}
+
+/// Takes back what an open ticket asks for, such as after `MAINT.md` began to forbid it. Whoever
+/// works on the ticket would otherwise go against the instructions.
+priv fn withdraw(project: i64, s: Subject, d: Decision, mut run: Run) needs { sql.Db, Tracker } fails { Error } {
+    let .Some(last) = last_ticket(project, s.key())? else { return () }
+    if last.target.is_empty() || compare_versions(last.target, s.installed) <= 0 { return () }
+    if last.identifier.is_empty() { return drop_ticket(last.uid)? }
+    if Tracker.find(last.uid)?.state != .Open { return () }
+    let quote = if d.instruction.trim().is_empty() { "" } else { "\n\nMAINT.md says: \"${squeeze(d.instruction)}\"" }
+    Tracker.comment(last.uid, "Please don't do this for now, because things have changed since it was filed. ${squeeze(d.reason)}$quote")?
+    retarget_ticket(last.uid, "", last.holes)?
+    run.done.push("took back ${last.identifier}: ${last.title}")
+}
+
+/// A package that is only there because another one needs it, and what was decided about it.
+priv struct Part { subject: Subject, target: str }
+
+priv fn Part.holes(p: Part) -> str {
+    let out: Vec<str> = []
+    for h in holes_of(p.subject).split(" ") { if !h.is_empty() { out.push("${p.subject.name}/$h") } }
+    std.text.join(out, " ")
+}
+
+/// Names from outside, made safe to put in a sentence.
+priv fn plain(name: str) -> str { squeeze(name.replace("`", "'")) }
+
+priv fn severity_of(s: Subject) -> str { match priority_of(s) { 1 => "critical", 2 => "high", 3 => "medium", _ => "low or unknown" } }
+
+priv fn list_parts(parts: [Part]) -> str {
+    let out = ""
+    for p in parts {
+        out.push("- `${plain(p.subject.name)}` ${p.subject.installed} to at least **${p.target}** (${severity_of(p.subject)})\n")
+    }
+    out
+}
+
+/// One ticket for all of a lockfile's vulnerable packages that the project doesn't name itself.
+/// They are usually fixed in one go, by updating what brings them in.
+priv fn bundle_ticket(source: str, parts: [Part]) -> Decision {
+    let holes: u64 = 0
+    let worst = parts[0].subject.clone()
+    for p in parts { holes += p.subject.vulnerabilities.len(); if priority_of(p.subject) < priority_of(worst) { worst = p.subject.clone() } }
+    Decision {
+        action: .Ticket,
+        subject: source.clone(),
+        title: if parts.len() == 1 { "Update ${plain(worst.name)}, a vulnerable indirect package in $source" } else { "Update ${parts.len()} vulnerable indirect packages in $source" },
+        details: "These packages are only in `$source` because other packages need them, and the versions in use have known vulnerabilities:\n\n${list_parts(parts)}\nUpdating the packages that bring them in is usually enough. Where it isn't, override the version. Do it all in one change if that works.",
+        reason: "Known vulnerabilities: $holes. The most severe is ${severity_of(worst)}, in ${plain(worst.name)}.",
+        by_model: false,
+    }
+}
+
+/// Files or updates the ticket of every lockfile. Its parts come from what is remembered, because
+/// most of them were decided in earlier runs.
+priv fn settle_bundles(project: i64, text: str, read: Instructions, subjects: [Subject], mut run: Run) needs { sql.Db, Tracker, std.sys.Clock, std.sys.Random } fails { Error } {
+    let sources: Vec<str> = []
+    for s in subjects { if s.indirect && !sources.contains(s.source) { sources.push(s.source.clone()) } }
+    for source in sources {
+        let parts: Vec<Part> = []
+        let targets: Vec<str> = []
+        let holes: Vec<str> = []
+        let key = "bundle|${std.text.ascii_lower_str(source)}"
+        let asked_before = match last_ticket(project, key)? { .Some(t) => " ${t.target}", .None => "" }
+        let gone = ""
+        for s in subjects {
+            if !s.indirect || s.source != source { continue }
+            let facts = facts_of(s, text, read.rules)
+            let .Some(target) = ticket_target(project, s.key(), facts)? else {
+                let decided = decide_by_rule(s, read.rules).is_some() || is_settled(project, s.key(), facts)?
+                if decided && asked_before.contains(" ${s.name}@") { gone.push("- `${plain(s.name)}`\n") }
+                continue
+            }
+            let p = Part { subject: s.clone(), target }
+            targets.push("${s.name}@${p.target}")
+            holes.push(p.holes())
+            parts.push(p)
+        }
+        if parts.is_empty() && gone.is_empty() { continue }
+        let news = if parts.is_empty() { "" } else { "This is the whole list now:\n\n${list_parts(parts)}\n" }
+        if !gone.is_empty() { news.push("Please leave these alone for now, because MAINT.md or what is known about them has changed:\n\n$gone") }
+        targets.sort()
+        holes.sort()
+        let c = Claim { key, target: std.text.join(targets, " "), holes: std.text.join(holes, " "), news, withdrawn: !gone.is_empty() }
+        match try needs_ticket(project, c, mut run) {
+            .Ok(.None) => (),
+            .Ok(.Some(canceled)) => {
+                let asked: Vec<Part> = []
+                let about: Vec<Subject> = []
+                let worst: i64 = 4
+                for p in parts {
+                    if !has_new(canceled, p.holes()) { continue }
+                    asked.push(Part { subject: p.subject.clone(), target: p.target.clone() })
+                    about.push(p.subject.clone())
+                    worst = std.num.min(worst, priority_of(p.subject))
+                }
+                if asked.is_empty() { continue }
+                let d = bundle_ticket(source, asked)
+                keep_ticket(project, TicketRow { uid: new_uuid()?, subject: c.key.clone(), target: c.target.clone(), holes: c.holes.clone(), title: d.title.clone(), body: ticket_body(d, about, text, read), priority: worst, identifier: "", url: "" })?
+            }
+            .Err(e) => run.problems.push("$source: ${e.message()}"),
+        }
     }
 }
 
@@ -91,10 +212,13 @@ priv fn send_tickets(project: i64, mut run: Run) needs { sql.Db, Tracker } fails
                 mark_filed(t.uid, filed)?
                 run.done.push("filed ${filed.identifier}: ${t.title} ${filed.url}")
             }
-            .Err(e) => run.problems.push("Couldn't file \"${t.title}\", will try again: ${e.message()}"),
+            .Err(e) => { run.failed = true; run.problems.push("Couldn't file \"${t.title}\", will try again: ${e.message()}") }
         }
     }
 }
+
+/// How long a critical vulnerability may stay undecided, in seconds, before code alerts the owner.
+priv const UNDECIDED: i64 = 4 * 3600
 
 /// One full run over a project.
 pub fn maintain(project: Project, at: Checkout, model: str, only: Option<str>) -> Run needs { sql.Db, Tracker, std.tasks.Tasks, Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Error } {
@@ -121,6 +245,7 @@ pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, sub
         if decide_by_rule(s, read.rules) is .Some(d) {
             conflicts.push(s.key())
             raise_alert(project.id, s.key(), fingerprint("${holes_of(s)}|${d.instruction}"), "${project.name}: a critical fix needs your decision", "${d.title}.\n\n${d.reason}\n\nMAINT.md: \"${squeeze(d.instruction)}\"")?
+            if !s.indirect { withdraw(project.id, s, d, mut run) catch { e => run.problems.push("${s.name}: ${e.message()}") } }
             run.decisions.push(d)
         } else if !is_settled(project.id, s.key(), facts_of(s, text, read.rules))? {
             open.push(s.clone())
@@ -128,21 +253,33 @@ pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, sub
     }
     let answers = decide_all(at, text, read, open, mut run)
     for i in 0..open.len() {
-        let .Some(d) = answers[i].clone() else { continue }
         let s = open[i].clone()
-        if d.action == .Ticket {
-            match try needs_ticket(project.id, s, d, mut run) {
-                .Ok(yes) => {
-                    if yes { keep_ticket(project.id, TicketRow { uid: new_uuid()?, subject: s.key(), target: d.target.clone(), holes: holes_of(s), title: d.title.clone(), body: ticket_body(d, s, text, read), priority: priority_of(s), identifier: "", url: "" })? }
+        let .Some(d) = answers[i].clone() else {
+            // Something critical doesn't wait for a model that stays away.
+            if s.has_critical() && now_seconds() - std.num.max(project.worked_at, project.added_at) > UNDECIDED {
+                raise_alert(project.id, s.key(), fingerprint("undecided|${holes_of(s)}"), "${project.name}: a critical vulnerability is waiting", "${s.name} ${s.installed} has a critical vulnerability, and maint hasn't been able to decide about it for hours. Please look at it yourself.\n\n${shorten(holes_of(s), 300)}")?
+            }
+            continue
+        }
+        if d.action == .Ticket && !s.indirect {
+            let c = Claim { key: s.key(), target: d.target.clone(), holes: holes_of(s), news: "It should now go to **${d.target}**.\n\n${squeeze(d.reason)}" }
+            match try needs_ticket(project.id, c, mut run) {
+                .Ok(due) => {
+                    if due.is_some() { keep_ticket(project.id, TicketRow { uid: new_uuid()?, subject: c.key.clone(), target: c.target.clone(), holes: c.holes.clone(), title: d.title.clone(), body: ticket_body(d, [s.clone()], text, read), priority: priority_of(s), identifier: "", url: "" })? }
                 }
                 // Not remembering the decision makes the next run take it again.
                 .Err(e) => { run.problems.push("${d.subject}: ${e.message()}"); continue }
             }
         }
+        if d.action != .Ticket && !s.indirect {
+            withdraw(project.id, s, d, mut run) catch { e => { run.problems.push("${d.subject}: ${e.message()}"); continue } }
+        }
         // A chore has no facts that could change, so it gets another look every day.
         let again: Option<i64> = if s.installed.is_empty() && d.action != .Wait { .Some(24) } else { .None }
         keep_decision(project.id, s.key(), facts_of(s, text, read.rules), d, again)?
     }
+    // With only some of the subjects at hand, a lockfile's list would be cut short.
+    if whole { settle_bundles(project.id, text, read, subjects, mut run)? }
     send_tickets(project.id, mut run)?
     // A check that failed says nothing about whether a conflict is over.
     if run.problems.is_empty() && whole {

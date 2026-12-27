@@ -79,6 +79,8 @@ pub struct Run {
     pub packages: u64 = 0
     pub decisions: Vec<Decision> = []
     pub problems: Vec<str> = []
+    /// Something kept maint from doing its job, rather than from doing one part of it.
+    pub failed: bool = false
     /// What was done about it, for people to read.
     pub done: Vec<str> = []
 }
@@ -114,7 +116,9 @@ priv fn dependency_subjects(at: Checkout, mut run: Run) -> Vec<Subject> needs { 
         let releases = package_versions(s.ecosystem, s.name, s.installed) catch {
             e => { run.problems.push("No versions of ${s.name}: ${e.message()}"); [] }
         }
-        out.push(Subject { releases, ..s.clone() })
+        let same: u64 = 0
+        for o in found { if o.name == s.name && o.ecosystem == s.ecosystem && o.source == s.source { same += 1 } }
+        out.push(Subject { releases, indirect: !direct, repeated: same > 1, ..s.clone() })
     }
     out
 }
@@ -129,7 +133,7 @@ priv const AT_ONCE: u64 = 4
 
 /// Finds everything that may need a decision. `only` limits it to one subject.
 pub fn gather(at: Checkout, read: Instructions, only: Option<str>, mut run: Run) -> Vec<Subject> needs { Model, Web, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let subjects = dependency_subjects(at, mut run) catch { e => { run.problems.push(e.message()); [] } }
+    let subjects = dependency_subjects(at, mut run) catch { e => { run.failed = true; run.problems.push(e.message()); [] } }
     let wanted: Vec<Subject> = []
     for s in subjects { if needs_decision(s, read.rules) && (only is .None || same_name(only ?? "", s.name)) { wanted.push(s.clone()) } }
     for w in read.wishes {
@@ -153,7 +157,7 @@ pub fn decide_all(at: Checkout, text: str, read: Instructions, subjects: [Subjec
     let answers = std.tasks.for_n_bounded(subjects.len(), AT_ONCE, { i => try decide(at, text, read, subjects[i]) })
     for i in 0..answers.len() {
         match answers[i].clone() {
-            .Ok(d) => { run.decisions.push(d.clone()); out.push(.Some(d)) }
+            .Ok(d) => { run.decisions.push(Decision { bundle: if subjects[i].indirect { subjects[i].source.clone() } else { "" }, ..d.clone() }); out.push(.Some(d)) }
             .Err(e) => { run.problems.push("${subjects[i].name}: ${e.message()}"); out.push(.None) }
         }
     }

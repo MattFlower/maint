@@ -71,3 +71,10 @@ pub fn is_prerelease(version: str) -> bool { parse_version(version).stage < 0 }
 
 /// A version maint can compare: it has a number in it.
 pub fn is_version(text: str) -> bool { !parse_version(text).numbers.is_empty() }
+
+/// Whether two versions have the same first number.
+pub fn same_major(a: str, b: str) -> bool {
+    let x = parse_version(a).numbers
+    let y = parse_version(b).numbers
+    !x.is_empty() && !y.is_empty() && x[0] == y[0]
+}

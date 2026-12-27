@@ -131,8 +131,16 @@ Where step 1 stands:
 - **Works:** everything from reading `MAINT.md` to filing tickets, tested against a real ptrack with an empty database. The cases above, and harder ones that no code enforces, are in `model_tests.blood`, except the alert case, which is code and has ordinary tests. `MAINT_MODEL=... BLOOD_NO_VERDICT_CACHE=1 blood test --tag model --show-output` tries a model 8 times on each and takes about 5 minutes.
 - **4-bit or 8-bit:** on 2026-12-26 the 8-bit got 104 of 104 right and the 4-bit 205 of 208. The 4-bit needs 24 GB instead of 51 GB and is a third faster on real projects, but it misread `MAINT.md` more often while maint's own prompt was unclear.
 - **Not tried for real:** an alert to a phone (`maint alerts test`), and Linear.
-- **Not built:** the alert for when maint can't do its job for a day, which needs the schedule; confirming rules and previewing changes, which need the UI; and a tool to read web pages, which needs a decision about what may leave the project.
-- **Open:** a vulnerable package that is only there because another one needs it gets its own ticket. One ticket for each lockfile, or for the package that brings it in, may be better.
+- **Not built:** confirming rules and previewing changes, which need the UI; and a tool to read web pages, which needs a decision about what may leave the project.
+- **Indirect packages:** the vulnerable ones of a lockfile share one ticket, which names the lowest safe version of each. It is updated while it is open, and filed again for what is left if it was closed half done.
+
+Where step 2 stands:
+
+- **Works:** the image, `deploy/maint-mini`, copying projects from GitHub, and the schedule, tried together in a container on `nebula` with a throwaway ptrack. Each look at a project is a process of its own, so a crash can't stop the schedule.
+- **Alerts in code:** when nothing has worked for a day, and when a critical vulnerability has been undecided for 4 hours because the model is away.
+- **Binding in both directions:** when `MAINT.md` starts to forbid what an open ticket asks for, maint takes it back in a comment.
+- **Not built:** login, the UI, runtime and uptime checks, and an alert when the container itself won't start.
+- **Before the public name:** `nebula` needs a fixed address, and oMLX has to start by itself after a restart. On 2026-12-26 it didn't.
 
 ## Not checked yet
 
