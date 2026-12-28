@@ -327,7 +327,9 @@ test "answers, settings and jobs are checked before they are kept" {
 }
 
 test "the settings offer every kind of alert" {
-    for k in KINDS { assert PAGE_JS.contains("\n  $k: '") }
+    let rest = PAGE_JS[PAGE_JS.find("\nconst KINDS = {") ?? PAGE_JS.len()..].clone()
+    let offered = rest[..rest.find("\n}") ?? 0].clone()
+    for k in KINDS { assert offered.contains("\n  $k: '") }
 }
 
 test "a piped password is the first line only" {

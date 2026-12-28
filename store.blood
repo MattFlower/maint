@@ -93,7 +93,8 @@ CREATE TABLE sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERE
 
 priv const SCHEMA_V4: str = r#"
 ALTER TABLE alerts ADD COLUMN kind TEXT NOT NULL DEFAULT '';
-UPDATE alerts SET kind = CASE WHEN subject = 'maint' THEN 'stuck' WHEN target <> '' THEN 'decision' ELSE 'undecided' END;
+-- Before version 3 a decision had no target, so only its title tells.
+UPDATE alerts SET kind = CASE WHEN subject = 'maint' THEN 'stuck' WHEN target <> '' OR title = (SELECT name FROM projects WHERE id = project_id) || ': a critical fix needs your decision' THEN 'decision' ELSE 'undecided' END;
 "#
 
 pub fn migrate() needs { sql.Db } fails { Error } {
