@@ -42,6 +42,14 @@ priv fn push_reply(r: Reply) -> PushReply fails { Error } {
     p
 }
 
+/// When the clock last struck `hour`, in seconds since 1970, for a clock that is `offset` seconds
+/// ahead of UTC.
+pub fn last_struck(hour: i64, t: std.time.Timestamp, offset: i64) -> i64 {
+    let local = t.ns / 1_000_000_000 + offset
+    let at = local - local % 86400 + hour * 3600
+    (if at <= local { at } else { at - 86400 }) - offset
+}
+
 /// Whether it is night, for a clock that is `offset` seconds ahead of UTC. Night lasts from one
 /// hour to another, and there is none if they are the same.
 pub fn is_night(t: std.time.Timestamp, offset: i64, from: i64, to: i64) -> bool {

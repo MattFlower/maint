@@ -537,7 +537,7 @@ function settingsPage() {
     const from = h('select.inline', { 'aria-label': 'From' }, hours(all.night_from)), to = h('select.inline', { 'aria-label': 'Until' }, hours(all.night_to))
     const ticks = Object.keys(KINDS).map((k) => h('input', { type: 'checkbox', value: k, checked: all.night_kinds.includes(k) }))
     const through = h('fieldset', null, h('legend', null, 'Let these through anyway'), ticks.map((t) => h('label.tick', null, t, KINDS[t.value])))
-    const none = h('p.quiet', { style: 'margin-top:10px' }), tell = () => { through.hidden = from.value === to.value; none.textContent = through.hidden ? 'Alerts come at any hour.' : 'An alert that comes up in these hours waits until ' + clock(+to.value) + ', unless you let its kind through below. If the problem is over by then, it is dropped.' }
+    const none = h('p.quiet', { style: 'margin-top:10px' }), tell = () => { through.hidden = from.value === to.value; none.textContent = through.hidden ? 'Alerts come at any hour.' : 'In these hours no alert comes or repeats, unless you let its kind through below. The others wait until ' + clock(+to.value) + '. Then maint looks again, and drops those whose problem is over.' }
     from.addEventListener('change', tell); to.addEventListener('change', tell); tell()
     const test = h('button.btn', { onclick: async () => { test.disabled = true; try { await job('alert'); toast('Sent. It should be on your phone now.') } catch (e) { toast(e.message) } test.disabled = false } }, 'Send a test alert')
     return [h('div.head', null, h('div', null, h('h1', null, 'Settings'))),

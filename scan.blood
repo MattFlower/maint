@@ -85,6 +85,8 @@ pub struct Run {
     pub preview: bool = false
     /// What was done about it, for people to read.
     pub done: Vec<str> = []
+    /// The project that was looked at, if that was all of it. Its alerts are as true as they get.
+    pub looked_at: Option<i64> = .None
 }
 
 pub fn open_checkout(root: str) -> Checkout needs { std.sys.Process, std.sys.Fs } fails { Error } {

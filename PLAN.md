@@ -49,9 +49,9 @@ There are two levels: interrupt, or silence. Anything that isn't on this list on
 A critical vulnerability with an allowed fix is an urgent ticket, not an interruption.
 
 - **Code decides what qualifies,** not the model's sense of urgency.
-- **One alert per problem.** It repeats until you acknowledge it, then stays quiet unless the problem gets worse.
+- **One alert per problem.** It repeats until you acknowledge it, then stays quiet unless the problem gets worse. Quiet hours interrupt the repeating.
 - **Several at once become one alert.**
-- **Nothing at night.** Alerts raised between 22:00 and 08:00 local time wait until morning, and are dropped if they no longer apply. The hours are a setting, and so are the kinds of alert that come through anyway: none by default. A new kind goes in `KINDS` in `store.blood` and in `page.blood`, and then the settings offer it.
+- **Nothing at night.** Between 22:00 and 08:00 local time alerts wait until morning, and one that is repeating is stopped and waits too. In the morning maint looks at the project again, and drops the alerts that no longer apply. If that look fails, they are sent, because maint can't tell. The hours are a setting, and so are the kinds of alert that come through anyway: none by default. A new kind goes in `KINDS` in `store.blood` and in `page.blood`, and then the settings offer it.
 - **You can answer it.** The alert opens a page with the choices, "Allow 1.2.4 this once" or "Keep my instruction" for a week up to a year. No ticket is filed until you answer, so no agent acts early. Allowing it files the ticket by code, so it works without the model, and the answer can be changed later.
 
 **Delivery: Pushover.** Its emergency priority repeats until acknowledged and tells maint when that happens. It gives up after 3 hours at most, so maint sends it again. It sits behind a `Notifier` service, so it can be replaced.

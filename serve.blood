@@ -72,8 +72,10 @@ pub fn keep_watch(data: str) needs { sql.Db, std.sys.Process, std.sys.Fs, std.sy
     while true {
         try {
             if now_seconds() - swept >= 600 { swept = now_seconds(); sweep("$data/repos")? }
+            // Not knowing them only delays their alerts, and mustn't keep maint from looking.
+            let unsure = unsure_projects() ?? []
             for p in list_projects()? {
-                if !is_due(p, next_decision(p.id, p.started_at)?, now_seconds()) { continue }
+                if !is_due(p, next_decision(p.id, p.started_at)?, now_seconds()) && !unsure.contains(p.id) { continue }
                 std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.sys.Clock.wall())} looking at ${p.name}")
                 mark_started(p.id)?
                 note_result(p, run_self(["scan", p.name.clone()], 3600))?
