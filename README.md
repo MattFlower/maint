@@ -90,7 +90,7 @@ Then open http://localhost:7879, add a project, and send yourself a test alert u
 
 `maint-mini help` also lists what the browser can do, for scripts.
 
-maint looks at every project every 6 hours, and sooner when something it was waiting for is due. If it can't do its job for a day, for example because the model is gone, it sends an alert. Alerts wait until morning between 22:00 and 8:00, or whatever you choose under Settings.
+maint looks at every project every 6 hours, and sooner when something it was waiting for is due. If it can't do its job for a day, for example because the model is gone, it sends an alert. Between 22:00 and 8:00 alerts wait until morning, also those that were repeating. Then maint looks at the project again, and only sends what is still true, or what it couldn't check. Under Settings you can change these hours, and choose kinds of alert that come through anyway.
 
 What `install` was told is in `~/.maint/mini.conf`. Keys are files in `~/.maint/secrets` that only your account can read. The browser never shows them.
 

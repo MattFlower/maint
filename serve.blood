@@ -28,7 +28,7 @@ pub fn note_result(p: Project, failure: str) needs { sql.Db, std.sys.Clock } fai
     if !p.live { return () }
     let since = std.num.max(p.worked_at, p.added_at)
     if now_seconds() - since < PATIENT { return () }
-    raise_alert(p.id, "maint", "since $since", "maint hasn't been able to check ${p.name} for a day", "Nothing about ${p.name} is being watched until this is fixed. The last problem was:\n\n$failure")?
+    raise_alert(p.id, "stuck", "maint", "since $since", "maint hasn't been able to check ${p.name} for a day", "Nothing about ${p.name} is being watched until this is fixed. The last problem was:\n\n$failure")?
 }
 
 /// Runs maint itself once more. A separate process can't take the schedule down with it.
@@ -72,8 +72,10 @@ pub fn keep_watch(data: str) needs { sql.Db, std.sys.Process, std.sys.Fs, std.sy
     while true {
         try {
             if now_seconds() - swept >= 600 { swept = now_seconds(); sweep("$data/repos")? }
+            // Not knowing them only delays their alerts, and mustn't keep maint from looking.
+            let unsure = unsure_projects() ?? []
             for p in list_projects()? {
-                if !is_due(p, next_decision(p.id, p.started_at)?, now_seconds()) { continue }
+                if !is_due(p, next_decision(p.id, p.started_at)?, now_seconds()) && !unsure.contains(p.id) { continue }
                 std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.sys.Clock.wall())} looking at ${p.name}")
                 mark_started(p.id)?
                 note_result(p, run_self(["scan", p.name.clone()], 3600))?

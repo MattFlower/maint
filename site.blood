@@ -26,7 +26,7 @@ priv struct AnswerBody { answer: str, days: i64 = 0 }
 priv struct JobBody { kind: str, project: i64 = 0 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SettingsBody { model: Option<str> = .None, night_from: Option<i64> = .None, night_to: Option<i64> = .None }
+priv struct SettingsBody { model: Option<str> = .None, night_from: Option<i64> = .None, night_to: Option<i64> = .None, night_kinds: Option<Vec<str>> = .None }
 
 /// A project as the list shows it.
 @derive(std.Json)
@@ -51,7 +51,7 @@ priv struct ProjectCard {
 }
 
 @derive(std.Json)
-priv struct Overview { me: str, projects: Vec<ProjectCard>, alerts: Vec<AlertRow>, model: str, night_from: i64, night_to: i64, tracker: str }
+priv struct Overview { me: str, projects: Vec<ProjectCard>, alerts: Vec<AlertRow>, model: str, night_from: i64, night_to: i64, night_kinds: Vec<str>, tracker: str }
 
 @derive(std.Json)
 priv struct Detail {
@@ -207,7 +207,7 @@ priv fn overview(me: str, model: str, tracker: str) -> Overview needs { sql.Db }
     let alerts: Vec<AlertRow> = []
     // The receipt lets whoever has it stop an alert, so it stays here.
     for a in list_alerts()? { alerts.push(AlertRow { receipt: "", ..a.clone() }) }
-    Overview { me: me.clone(), projects, alerts, model: chosen_model(model)?, night_from: from, night_to: to, tracker: tracker.clone() }
+    Overview { me: me.clone(), projects, alerts, model: chosen_model(model)?, night_from: from, night_to: to, night_kinds: night_kinds()?, tracker: tracker.clone() }
 }
 
 priv fn detail(id: i64, model: str) -> Detail needs { sql.Db } fails { Error } {
@@ -219,12 +219,14 @@ priv fn detail(id: i64, model: str) -> Detail needs { sql.Db } fails { Error } {
 
 priv fn change_settings(s: SettingsBody) needs { sql.Db } fails { Error } {
     for h in [s.night_from ?? 0, s.night_to ?? 0] { if h < 0 || h > 23 { fail invalid("An hour is a number from 0 to 23.") } }
+    if s.night_kinds is .Some(kinds) { for k in kinds { if !is_one_of(k, KINDS) { fail invalid("maint doesn't know that kind of alert.") } } }
     if s.model is .Some(m) {
         if m.trim().is_empty() || m.len() > 200 { fail invalid("Choose a model.") }
         set_setting("model", m.trim())?
     }
     if s.night_from is .Some(h) { set_setting("night_from", "$h")? }
     if s.night_to is .Some(h) { set_setting("night_to", "$h")? }
+    if s.night_kinds is .Some(kinds) { set_setting("night_kinds", std.text.join(kinds, ","))? }
 }
 
 priv fn respond(req: http.Request, model: str, tracker: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Error } {

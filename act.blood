@@ -297,7 +297,7 @@ pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, sub
         let .Some(d) = answers[i].clone() else {
             // Something critical doesn't wait for a model that stays away.
             if s.has_critical() && now_seconds() - std.num.max(project.worked_at, project.added_at) > UNDECIDED {
-                raise_alert(project.id, s.key(), fingerprint("undecided|${holes_of(s)}"), "${project.name}: a critical vulnerability is waiting", "${s.name} ${s.installed} has a critical vulnerability, and maint hasn't been able to decide about it for hours. Please look at it yourself.\n\n${shorten(holes_of(s), 300)}")?
+                raise_alert(project.id, "undecided", s.key(), fingerprint("undecided|${holes_of(s)}"), "${project.name}: a critical vulnerability is waiting", "${s.name} ${s.installed} has a critical vulnerability, and maint hasn't been able to decide about it for hours. Please look at it yourself.\n\n${shorten(holes_of(s), 300)}")?
             }
             continue
         }
@@ -326,6 +326,7 @@ pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, sub
         return ()
     }
     if !run.preview { send_tickets(project.id, mut run)? }
+    if whole { run.looked_at = .Some(project.id) }
     // A check that failed says nothing about whether a conflict is over.
     if run.problems.is_empty() && whole {
         let keys: Vec<str> = []
@@ -335,25 +336,54 @@ pub fn settle(project: Project, at: Checkout, text: str, read: Instructions, sub
     }
 }
 
-/// Sends what is waiting, and sends again what nobody acknowledged. At night it only waits.
+priv fn zone_offset() -> i64 needs { std.sys.Clock } fails { Error } {
+    std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => fail outside("This computer doesn't know its time zone, so maint can't tell when it is night.") }
+}
+
+/// The projects with an alert that waited for the morning and may be over by now. They are looked
+/// at again before it is sent. A look that failed counts too, because then nobody can tell, and
+/// something critical has to come through.
+pub fn unsure_projects() -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { Error } {
+    let morning = last_struck(night()?.1, std.sys.Clock.wall(), zone_offset()?)
+    let out: Vec<i64> = []
+    for a in open_alerts()? {
+        if !a.live || a.state != "held" || a.made_at >= morning || out.contains(a.project_id) { continue }
+        let p = project_by_id(a.project_id)?
+        let ended = !p.busy && (p.worked_at >= p.started_at || !p.failure.is_empty())
+        if p.started_at < morning || !ended { out.push(p.id) }
+    }
+    out
+}
+
+/// Sends what is waiting, and sends again what nobody acknowledged. At night everything waits, also
+/// what repeats already, except for the kinds that the owner lets through.
 /// `site` is maint's own address, so that an alert opens where it can be answered.
 pub fn deliver_alerts(site: str, mut run: Run) needs { sql.Db, Notifier, std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.wall()
-    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => fail outside("This computer doesn't know its time zone, so maint can't tell when it is night.") }
+    let offset = zone_offset()?
     let (from, to) = night()?
+    let through = night_kinds()?
     for a in settled_alerts()? {
         // The phone has given up by itself if this fails for hours.
         Notifier.cancel(a.receipt) catch { e => { run.problems.push(e.message()); if now_seconds() - a.answered_at < 4 * 3600 { continue } } }
         set_alert(a.id, a.state, "")?
     }
+    let unsure = unsure_projects()?
     for a in open_alerts()? {
         if !a.live { continue }
+        let quiet = is_night(now, offset, from, to) && !through.contains(a.kind)
         if a.state == "sent" {
             let receipt = Notifier.check(a.receipt) catch { e => { run.problems.push(e.message()); continue } }
             if receipt == .Acknowledged { set_alert(a.id, "acknowledged", "")?; run.done.push("acknowledged: ${a.title}"); continue }
-            if receipt == .Waiting { continue }
+            if receipt == .Waiting && !quiet { continue }
+            if quiet {
+                // The phone would go on by itself for hours.
+                if receipt == .Waiting { Notifier.cancel(a.receipt) catch { e => { run.problems.push(e.message()); continue } } }
+                set_alert(a.id, "held", "")?
+            }
         }
-        if is_night(now, offset, from, to) { run.done.push("held until morning: ${a.title}"); continue }
+        if quiet { run.done.push("held until morning: ${a.title}"); continue }
+        if a.state == "held" && unsure.contains(a.project_id) && run.looked_at != .Some(a.project_id) { run.done.push("held until ${a.project} was looked at again: ${a.title}"); continue }
         match try Notifier.alert(a.title, a.message, if site.is_empty() { "" } else { "$site/alerts/${a.id}" }) {
             .Ok(receipt) => { set_alert(a.id, "sent", receipt)?; run.done.push("alerted: ${a.title}") }
             .Err(e) => run.problems.push("Couldn't send an alert, will try again: ${e.message()}"),
