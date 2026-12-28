@@ -365,7 +365,8 @@ pub struct AlertRow {
 
 priv const ALERT: str = "SELECT a.id, a.project_id, p.name AS project, p.live, a.kind, a.subject, a.title, a.message, a.state, a.receipt, a.target, a.instruction, a.until, a.answered_by, a.answered_at, a.made_at FROM alerts a JOIN projects p ON p.id = a.project_id"
 
-/// Raises an alert unless the same one was raised before. It is only sent later.
+/// Raises an alert unless the same one was raised before. It is only sent later, and replaces an
+/// older one about the same subject that nobody has reacted to.
 pub fn raise_alert(project: i64, kind: str, subject: str, cause: str, title: str, message: str) needs { sql.Db, std.sys.Clock } fails { Error } {
     keep_alert(project, kind, subject, cause, title, message, "", "")?
 }
@@ -380,6 +381,10 @@ priv fn keep_alert(project: i64, kind: str, subject: str, cause: str, title: str
     if !is_one_of(kind, KINDS) { fail invalid("maint doesn't know that kind of alert.") }
     let now = now_seconds()
     run_sql(sql"INSERT INTO alerts(project_id, kind, subject, cause, title, message, target, instruction, state, made_at) VALUES($project, $kind, $subject, $cause, $title, $message, $target, $instruction, 'held', $now) ON CONFLICT(project_id, subject, cause) DO UPDATE SET state = CASE WHEN alerts.state = 'over' THEN 'sent' WHEN alerts.state = 'kept' AND alerts.until <= $now THEN 'held' ELSE alerts.state END")?
+    // Whatever else is open about the same subject is about how it was before. Answers are kept,
+    // because it may become like that again.
+    run_sql(sql"UPDATE alerts SET state = 'over' WHERE project_id = $project AND subject = $subject AND cause <> $cause AND state IN ('held', 'sent')")?
+    run_sql(sql"DELETE FROM alerts WHERE project_id = $project AND subject = $subject AND state = 'over' AND receipt = ''")?
 }
 
 /// What the owner answered to an alert, or how far it got.
